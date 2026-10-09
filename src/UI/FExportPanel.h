@@ -2,12 +2,26 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "Image/FDisplaySettings.h"
 #include "Image/FImageExporter.h"
 #include "Image/FImageFormat.h"
+
+class FTexture;
+
+/** 后台生成的 SDR 缩略图；源尺寸单独保留，避免缩略图取整影响输出尺寸。 */
+struct FExportPreview
+{
+    EImageFormat SourceFormat = EImageFormat::Unknown;
+    int32_t SourceWidth = 0;
+    int32_t SourceHeight = 0;
+    int32_t Width = 0;
+    int32_t Height = 0;
+    std::vector<uint8_t> Rgb;
+};
 
 /**
  * 一次导出请求的来源
@@ -56,8 +70,10 @@ public:
      * 没有返回值：导出跑在后台线程上，结果稍后由 SetResult() 送回来。
      */
     using ExportCallback = std::function<void(const FExportSettings&, const FExportRequest&)>;
+    using PreviewCallback = std::function<bool(const FExportSettings&, const FExportRequest&)>;
 
     FExportPanel();
+    ~FExportPanel();
 
     /**
      * 打开面板
@@ -86,12 +102,15 @@ public:
     void SetResult(const FExportResult& InResult);
 
     void SetOnExport(ExportCallback Callback) { OnExport = std::move(Callback); }
+    void SetOnPreview(PreviewCallback Callback) { OnPreview = std::move(Callback); }
+    void SetPreview(const FExportPreview& Preview);
 
 private:
     void RenderSourceSection();
     void RenderFormatSection();
     void RenderColorMatrixSection();
     void RenderResolutionSection();
+    void RenderRotationPreview(float Size);
     void RenderDirectorySection();
 
     /// 结果文字 + 可点击的输出文件名
@@ -120,4 +139,8 @@ private:
     FExportResult Result;
 
     ExportCallback OnExport;
+    PreviewCallback OnPreview;
+    std::unique_ptr<FTexture> PreviewTexture;
+    bool bRequestPreview = false;
+    bool bPreviewLoading = false;
 };

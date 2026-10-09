@@ -29,7 +29,16 @@ enum class EExportResizeMode
 {
     Original,   ///< 保持原始尺寸
     Percent,    ///< 按百分比缩放
-    Width,      ///< 指定输出宽度，高度按原始宽高比推算
+    Width,      ///< 指定最终输出宽度，高度按旋转后的宽高比推算
+};
+
+/** 导出旋转角度，按顺时针方向排列 */
+enum class EExportRotation
+{
+    None,
+    Clockwise90,
+    HalfTurn,
+    CounterClockwise90,
 };
 
 /**
@@ -53,6 +62,8 @@ struct FExportSettings
      */
     FDisplaySettings Display;
 
+    /// 先旋转再缩放，TargetWidth 表示最终输出宽度
+    EExportRotation Rotation = EExportRotation::None;
     EExportResizeMode ResizeMode = EExportResizeMode::Original;
     float Percent = 100.0f;
     int32_t TargetWidth = 0;
@@ -83,7 +94,7 @@ namespace FImageExporter
     bool NeedsColorMatrix(EImageFormat SourceFormat, EExportFormat TargetFormat);
 
     /**
-     * 按设置推算输出尺寸。等比例，最小 1x1
+     * 按旋转后的宽高比推算最终输出尺寸。等比例，最小 1x1
      */
     void GetTargetSize(
         const FExportSettings& Settings,
@@ -103,7 +114,7 @@ namespace FImageExporter
     /**
      * 导出一幅图像
      *
-     * 内部流程：转 RGB8 -> 等比例重采样 -> 编码。
+     * 内部流程：转 RGB8 -> 旋转 -> 等比例重采样 -> 编码。
      * 转 RGB8 走 FImageSampler，与直方图/差值同一套解读，所见即所得。
      *
      * @param BayerPattern 仅 Bayer 源用得上

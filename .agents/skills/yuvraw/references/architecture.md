@@ -41,7 +41,7 @@ src/
     FImageSampler          源 RGB 码值/像素探针采样 + 整图转 SDR RGB8
     FCodeHistogram.h       无 GL/UI 依赖：完整位深分桶、越界计数、保留全部计数的绘图聚合
     FImageCompare          差值图 + 最大差/平均差/差异占比/PSNR
-    FImageExporter         导出：转 RGB8 -> 等比例重采样 -> 编码（PNG/JPEG/BMP 走 WIC）
+    FImageExporter         导出：转 RGB8 -> 旋转 -> 等比例重采样 -> 编码（PNG/JPEG/BMP 走 WIC）
     FWebpEncoder           **自研无损 WebP(VP8L) 编码器** —— Windows 只有解码器，详见 export.md
   UI/
     FMenuBar               文件/设置/帮助菜单（文件菜单留了 extras 插槽给"最近打开"）
@@ -50,7 +50,7 @@ src/
     FPropertyPanel         编辑对象切换 + 格式/分辨率(含候选下拉)/stride/位深/Bayer + 色彩标准/范围/通道
     FHistogramPanel        RGB + 亮度直方图（降采样统计）
     FComparePanel          对比图选择、移除主图/对比图、差值计算、统计量、显示目标切换
-    FExportPanel           导出设置的模态弹窗（格式/色彩矩阵/等比例缩放/保存目录）
+    FExportPanel           导出设置的模态弹窗（格式/色彩矩阵/旋转/等比例缩放/保存目录）
     FUiIcons               ImDrawList 画的文件夹/文件/镜像/旋转/链条/并联图标 + 转圈动画 + 忙碌遮罩（字体没有 emoji，详见 ui.md）
     FUiScale               主窗口 DPI 对应的应用级 UI 比例；供自定义尺寸与 ImDrawList 绘制统一缩放
     FUiFont                用全部中英文 UI 资源与常用中文/Latin 范围构建字体图集

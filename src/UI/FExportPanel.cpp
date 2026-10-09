@@ -3,6 +3,7 @@
 
 #include "Core/FFileDialog.h"
 #include "FUiScale.h"
+#include "gl/FTexture.h"
 
 #include <imgui.h>
 
@@ -38,6 +39,8 @@ namespace
     constexpr float kBadgeRounding = 12.0f;
     constexpr float kFormLabelWidth = 92.0f;
     constexpr float kCompactInputWidth = 150.0f;
+    constexpr float kRotationPreviewSize = 80.0f;
+    constexpr float kRotationComboWidth = 230.0f;
     constexpr float kBrowseButtonWidth = 112.0f;
     constexpr float kPrimaryButtonWidth = 120.0f;
     constexpr float kSecondaryButtonWidth = 88.0f;
@@ -203,6 +206,34 @@ FExportPanel::FExportPanel()
 {
 }
 
+FExportPanel::~FExportPanel() = default;
+
+void FExportPanel::SetPreview(const FExportPreview& Preview)
+{
+    bPreviewLoading = false;
+    PreviewTexture.reset();
+    if (Preview.Width <= 0 || Preview.Height <= 0 ||
+        Preview.Rgb.size() != static_cast<size_t>(Preview.Width) * Preview.Height * 3)
+    {
+        return;
+    }
+
+    SourceFormat = Preview.SourceFormat;
+    SourceWidth = Preview.SourceWidth;
+    SourceHeight = Preview.SourceHeight;
+    PreviewTexture = std::make_unique<FTexture>();
+    // Poll 在主 Context 上交接；保留调用方的纹理绑定。
+    GLint previousTexture = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+    const bool created = PreviewTexture->Create(
+        Preview.Width, Preview.Height, Preview.Rgb.data(), GL_RGB8, GL_RGB);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(previousTexture));
+    if (!created)
+    {
+        PreviewTexture.reset();
+    }
+}
+
 void FExportPanel::SetResult(const FExportResult& InResult)
 {
     Result = InResult;
@@ -235,7 +266,13 @@ void FExportPanel::Open(
     Settings.Display = Display;
 
     Settings.OutputDirectory = DefaultDirectory;
-    Settings.TargetWidth = InSourceWidth;
+    Settings.TargetWidth = (Settings.Rotation == EExportRotation::Clockwise90
+        || Settings.Rotation == EExportRotation::CounterClockwise90)
+        ? InSourceHeight : InSourceWidth;
+
+    PreviewTexture.reset();
+    bRequestPreview = true;
+    bPreviewLoading = true;
 
     Result = FExportResult();
 
@@ -440,6 +477,7 @@ void FExportPanel::RenderColorMatrixSection()
                 IM_ARRAYSIZE(kColorSpaceNames)))
         {
             Settings.Display.ColorSpace = static_cast<EColorSpace>(colorSpaceIndex);
+            bRequestPreview = true;
         }
 
         ImGui::TableNextRow();
@@ -455,6 +493,7 @@ void FExportPanel::RenderColorMatrixSection()
                 IM_ARRAYSIZE(kColorRangeNames)))
         {
             Settings.Display.ColorRange = static_cast<EColorRange>(colorRangeIndex);
+            bRequestPreview = true;
         }
 
         ImGui::EndTable();
@@ -490,6 +529,49 @@ void FExportPanel::RenderColorMatrixSection()
     }
 }
 
+void FExportPanel::RenderRotationPreview(float Size)
+{
+    const ImVec2 position = ImGui::GetCursorScreenPos();
+    const ImVec2 end(position.x + Size, position.y + Size);
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->AddRectFilled(position, end, ImGui::GetColorU32(ImGuiCol_FrameBg), FUiScale::Apply(4.0f));
+
+    if (PreviewTexture && SourceWidth > 0 && SourceHeight > 0)
+    {
+        const int rotation = static_cast<int>(Settings.Rotation);
+        const bool swapsDimensions = rotation == 1 || rotation == 3;
+        const float width = static_cast<float>(swapsDimensions ? SourceHeight : SourceWidth);
+        const float height = static_cast<float>(swapsDimensions ? SourceWidth : SourceHeight);
+        const float scale = std::max(1.0f, Size - FUiScale::Apply(8.0f)) / std::max(width, height);
+        const ImVec2 topLeft(position.x + (Size - width * scale) * 0.5f,
+            position.y + (Size - height * scale) * 0.5f);
+        const ImVec2 bottomRight(topLeft.x + width * scale, topLeft.y + height * scale);
+        const ImVec2 uv[] = { ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1), ImVec2(0, 1) };
+        // 屏幕四角逆向查找源 UV，顺时针旋转时左上角来自源图左下角。
+        drawList->AddImageQuad(
+            static_cast<ImTextureID>(PreviewTexture->GetID()),
+            topLeft, ImVec2(bottomRight.x, topLeft.y), bottomRight, ImVec2(topLeft.x, bottomRight.y),
+            uv[(4 - rotation) % 4], uv[(5 - rotation) % 4],
+            uv[(6 - rotation) % 4], uv[(7 - rotation) % 4]);
+    }
+    else
+    {
+        const char* marker = bPreviewLoading ? "..." : "-";
+        const ImVec2 textSize = ImGui::CalcTextSize(marker);
+        drawList->AddText(ImVec2(position.x + (Size - textSize.x) * 0.5f,
+            position.y + (Size - textSize.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_TextDisabled), marker);
+    }
+
+    drawList->AddRect(position, end, ImGui::GetColorU32(ImGuiCol_Border), FUiScale::Apply(4.0f));
+    ImGui::Dummy(ImVec2(Size, Size));
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("%s", FLocalization::Text(bPreviewLoading ? EUiText::ExportPreviewLoading
+            : !PreviewTexture ? EUiText::ExportPreviewUnavailable
+            : Request.SourcePaths.size() > 1 ? EUiText::ExportPreviewFirst : EUiText::ExportPreview));
+    }
+}
+
 void FExportPanel::RenderResolutionSection()
 {
     RenderSectionHeading(FLocalization::Text(EUiText::OutputSize));
@@ -517,6 +599,35 @@ void FExportPanel::RenderResolutionSection()
 
     if (BeginFormTable("##ExportResolutionTable"))
     {
+        ImGui::TableNextRow();
+        RenderFormLabel(FLocalization::Text(EUiText::ExportRotation));
+
+        const char* rotationNames[] = {
+            FLocalization::Text(EUiText::ExportRotationNone),
+            FLocalization::Text(EUiText::ExportRotationClockwise90),
+            FLocalization::Text(EUiText::ExportRotationHalfTurn),
+            FLocalization::Text(EUiText::ExportRotationCounterclockwise90)
+        };
+        int32_t rotationIndex = static_cast<int32_t>(Settings.Rotation);
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float previewSize = std::min(FUiScale::Apply(kRotationPreviewSize), availableWidth * 0.3f);
+        const float comboWidth = std::max(1.0f, std::min(FUiScale::Apply(kRotationComboWidth),
+            availableWidth - previewSize - spacing));
+        ImGui::SetNextItemWidth(comboWidth);
+
+        if (ImGui::Combo(
+                "##ExportRotation",
+                &rotationIndex,
+                rotationNames,
+                IM_ARRAYSIZE(rotationNames)))
+        {
+            Settings.Rotation = static_cast<EExportRotation>(rotationIndex);
+        }
+
+        ImGui::SameLine(0.0f, spacing);
+        RenderRotationPreview(std::max(1.0f, previewSize));
+
         if (Settings.ResizeMode == EExportResizeMode::Percent)
         {
             ImGui::TableNextRow();
@@ -803,6 +914,12 @@ void FExportPanel::Render()
         Result = FExportResult();
         bScrollToResult = false;
         OnExport(Settings, Request);
+    }
+
+    if (bIsOpen && !bExportClicked && bRequestPreview && OnPreview && OnPreview(Settings, Request))
+    {
+        bRequestPreview = false;
+        bPreviewLoading = true;
     }
 
     ImGui::EndPopup();

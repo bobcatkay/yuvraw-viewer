@@ -75,6 +75,62 @@ namespace
         return wide;
     }
 
+    bool SwapsDimensions(EExportRotation Rotation)
+    {
+        return Rotation == EExportRotation::Clockwise90
+            || Rotation == EExportRotation::CounterClockwise90;
+    }
+
+    /** 按整像素重排 RGB8，不插值；宽高回填为旋转后的尺寸 */
+    void RotateRgb8(std::vector<uint8_t>& Rgb, int32_t& Width, int32_t& Height, EExportRotation Rotation)
+    {
+        if (Rotation == EExportRotation::None)
+        {
+            return;
+        }
+
+        const int32_t rotatedWidth = SwapsDimensions(Rotation) ? Height : Width;
+        std::vector<uint8_t> rotated(Rgb.size());
+
+        for (int32_t y = 0; y < Height; ++y)
+        {
+            for (int32_t x = 0; x < Width; ++x)
+            {
+                int32_t dx = x;
+                int32_t dy = y;
+
+                switch (Rotation)
+                {
+                case EExportRotation::Clockwise90:
+                    dx = Height - 1 - y;
+                    dy = x;
+                    break;
+                case EExportRotation::HalfTurn:
+                    dx = Width - 1 - x;
+                    dy = Height - 1 - y;
+                    break;
+                case EExportRotation::CounterClockwise90:
+                    dx = y;
+                    dy = Width - 1 - x;
+                    break;
+                default:
+                    break;
+                }
+
+                const uint8_t* source = Rgb.data() + (static_cast<size_t>(y) * Width + x) * 3;
+                uint8_t* destination = rotated.data() + (static_cast<size_t>(dy) * rotatedWidth + dx) * 3;
+                std::copy_n(source, 3, destination);
+            }
+        }
+
+        Rgb.swap(rotated);
+
+        if (SwapsDimensions(Rotation))
+        {
+            std::swap(Width, Height);
+        }
+    }
+
     /**
      * 缩小：面积平均
      *
@@ -409,6 +465,13 @@ namespace FImageExporter
             return;
         }
 
+        if (SwapsDimensions(Settings.Rotation))
+        {
+            std::swap(SourceWidth, SourceHeight);
+            OutWidth = SourceWidth;
+            OutHeight = SourceHeight;
+        }
+
         switch (Settings.ResizeMode)
         {
         case EExportResizeMode::Percent:
@@ -424,7 +487,7 @@ namespace FImageExporter
             if (Settings.TargetWidth > 0)
             {
                 OutWidth = Settings.TargetWidth;
-                // 高度由原始宽高比推算，保证等比例
+                // 高度由旋转后的宽高比推算，保证最终输出宽度符合设置
                 OutHeight = static_cast<int32_t>(
                     std::lround(static_cast<double>(SourceHeight) * Settings.TargetWidth / SourceWidth));
             }
@@ -517,12 +580,14 @@ namespace FImageExporter
             return false;
         }
 
-        const int32_t sourceWidth = Source.GetWidth();
-        const int32_t sourceHeight = Source.GetHeight();
+        int32_t sourceWidth = Source.GetWidth();
+        int32_t sourceHeight = Source.GetHeight();
 
         int32_t targetWidth = sourceWidth;
         int32_t targetHeight = sourceHeight;
         GetTargetSize(Settings, sourceWidth, sourceHeight, targetWidth, targetHeight);
+
+        RotateRgb8(rgb, sourceWidth, sourceHeight, Settings.Rotation);
 
         if (targetWidth != sourceWidth || targetHeight != sourceHeight)
         {

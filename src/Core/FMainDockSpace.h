@@ -247,6 +247,7 @@ private:
      * 发起一次导出。真正的活交给后台线程，这里只组装快照并启动任务。
      */
     void PerformExport(const FExportSettings& Settings, const FExportRequest& Request);
+    bool PrepareExportPreview(const FExportSettings& Settings, const FExportRequest& Request);
 
     /**
      * 在**工作线程**上跑完一次导出

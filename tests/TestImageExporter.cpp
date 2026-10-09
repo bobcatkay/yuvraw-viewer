@@ -13,6 +13,7 @@
 #include <windows.h>
 #include "WicDecodeTestHelper.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -309,6 +310,186 @@ static void RoundTrip(
     Check(Label, true);
 }
 
+// 非对称的六色网格，预期顺序直接写出，避免用另一份旋转公式作为测试真值。
+static constexpr uint8_t kRotationColors[][3] = {
+    { 10, 20, 30 }, { 40, 50, 60 }, { 70, 80, 90 },
+    { 100, 110, 120 }, { 130, 140, 150 }, { 160, 170, 180 }
+};
+
+static std::unique_ptr<FImageData> MakeRotationSource(int32_t Width, int32_t Height, int32_t BlockSize = 1)
+{
+    auto image = std::make_unique<FImageData>();
+    image->SetSize(Width * BlockSize, Height * BlockSize);
+    image->SetFormat(EImageFormat::RGB8);
+    image->AllocatePixelData(static_cast<size_t>(image->GetWidth()) * image->GetHeight() * 3);
+
+    for (int32_t y = 0; y < image->GetHeight(); ++y)
+    {
+        for (int32_t x = 0; x < image->GetWidth(); ++x)
+        {
+            const int32_t color = (y / BlockSize) * Width + x / BlockSize;
+            uint8_t* pixel = image->GetPixelData() + (static_cast<size_t>(y) * image->GetWidth() + x) * 3;
+            std::copy_n(kRotationColors[color], 3, pixel);
+        }
+    }
+
+    return image;
+}
+
+static void CheckRotatedExport(
+    const char* Label,
+    const FImageData& Source,
+    const FExportSettings& Settings,
+    int32_t ExpectedWidth,
+    int32_t ExpectedHeight,
+    const std::vector<int32_t>& ExpectedColors)
+{
+    int32_t previewWidth = 0;
+    int32_t previewHeight = 0;
+    FImageExporter::GetTargetSize(Settings, Source.GetWidth(), Source.GetHeight(), previewWidth, previewHeight);
+
+    if (previewWidth != ExpectedWidth || previewHeight != ExpectedHeight)
+    {
+        Check(Label, false, "输出尺寸预览错误");
+        return;
+    }
+
+    const std::string path = FImageExporter::MakeOutputPath(Settings, "rotation_fixture.rgb");
+    std::string error;
+
+    if (!FImageExporter::Export(Source, EBayerPattern::RGGB, Settings, path, error))
+    {
+        Check(Label, false, error.c_str());
+        return;
+    }
+
+    if (Settings.Format == EExportFormat::WEBP)
+    {
+        const auto codec = FWicImageLoader::GetCodecAvailability(".webp");
+        if (codec != EWicCodecAvailability::Available)
+        {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::u8path(path), ec);
+            if (codec == EWicCodecAvailability::Missing)
+            {
+                std::printf("%s: export OK; read-back SKIP (WIC WebP decoder missing)\n", Label);
+            }
+            else
+            {
+                Check(Label, false, "cannot enumerate WIC decoders");
+            }
+            return;
+        }
+    }
+
+    int32_t width = 0;
+    int32_t height = 0;
+    std::vector<uint8_t> decoded;
+    const bool bDecoded = DecodeWithWic(path, width, height, decoded);
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::u8path(path), ec);
+
+    if (!bDecoded || width != ExpectedWidth || height != ExpectedHeight)
+    {
+        Check(Label, false, "文件读回失败或尺寸错误");
+        return;
+    }
+
+    if (Settings.Format != EExportFormat::JPEG)
+    {
+        std::vector<uint8_t> expected;
+
+        for (int32_t color : ExpectedColors)
+        {
+            expected.insert(expected.end(), kRotationColors[color], kRotationColors[color] + 3);
+        }
+
+        if (decoded != expected)
+        {
+            Check(Label, false, "旋转后的像素顺序或颜色错误");
+            return;
+        }
+    }
+
+    Check(Label, true);
+}
+
+static void TestRotation()
+{
+    struct FRotationCase
+    {
+        EExportRotation Rotation;
+        int32_t Width;
+        int32_t Height;
+        std::vector<int32_t> Colors;
+    };
+
+    const FRotationCase cases[] = {
+        { EExportRotation::None, 3, 2, { 0, 1, 2, 3, 4, 5 } },
+        { EExportRotation::Clockwise90, 2, 3, { 3, 0, 4, 1, 5, 2 } },
+        { EExportRotation::HalfTurn, 3, 2, { 5, 4, 3, 2, 1, 0 } },
+        { EExportRotation::CounterClockwise90, 2, 3, { 2, 5, 1, 4, 0, 3 } }
+    };
+    const EExportFormat formats[] = {
+        EExportFormat::PNG, EExportFormat::BMP, EExportFormat::WEBP, EExportFormat::JPEG
+    };
+    const auto source = MakeRotationSource(3, 2);
+    // 每个色块占 2x2，缩小 50% 后必须精确回到六色网格。
+    const auto blocks = MakeRotationSource(3, 2, 2);
+
+    FExportSettings settings;
+    settings.OutputDirectory = TempDirectory();
+    settings.bOverwrite = true;
+
+    for (const FRotationCase& test : cases)
+    {
+        settings.Rotation = test.Rotation;
+        settings.ResizeMode = EExportResizeMode::Original;
+
+        for (EExportFormat format : formats)
+        {
+            settings.Format = format;
+            const std::string label = std::string(FImageExporter::GetDisplayName(format))
+                + " rotation " + std::to_string(static_cast<int32_t>(test.Rotation) * 90);
+            CheckRotatedExport(label.c_str(), *source, settings, test.Width, test.Height, test.Colors);
+        }
+
+        settings.Format = EExportFormat::PNG;
+        settings.ResizeMode = EExportResizeMode::Percent;
+        settings.Percent = 50.0f;
+        CheckRotatedExport("旋转 + 缩小 50%", *blocks, settings, test.Width, test.Height, test.Colors);
+
+        settings.ResizeMode = EExportResizeMode::Width;
+        settings.TargetWidth = test.Width;
+        CheckRotatedExport("旋转 + 最终目标宽度", *blocks, settings, test.Width, test.Height, test.Colors);
+
+        settings.ResizeMode = EExportResizeMode::Percent;
+        settings.Percent = 200.0f;
+        int32_t width = 0;
+        int32_t height = 0;
+        FImageExporter::GetTargetSize(settings, 3, 2, width, height);
+        Check("旋转 + 放大尺寸预览", width == test.Width * 2 && height == test.Height * 2);
+    }
+
+    settings.ResizeMode = EExportResizeMode::Original;
+    settings.Rotation = EExportRotation::Clockwise90;
+    const auto row = MakeRotationSource(3, 1);
+    CheckRotatedExport("单行顺时针旋转", *row, settings, 1, 3, { 0, 1, 2 });
+    const auto column = MakeRotationSource(1, 3);
+    CheckRotatedExport("单列顺时针旋转", *column, settings, 3, 1, { 2, 1, 0 });
+    const auto pixel = MakeRotationSource(1, 1);
+    CheckRotatedExport("单像素旋转", *pixel, settings, 1, 1, { 0 });
+
+    std::vector<uint8_t> original;
+    for (const auto& color : kRotationColors)
+    {
+        original.insert(original.end(), color, color + 3);
+    }
+    Check("旋转导出保持源像素不变",
+        source->GetWidth() == 3 && source->GetHeight() == 2
+        && std::equal(original.begin(), original.end(), source->GetPixelData()));
+}
+
 int wmain(int ArgumentCount, wchar_t* Arguments[])
 {
     if (!WicDecodeTestHelper::CheckResult("CoInitializeEx", CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
@@ -335,6 +516,9 @@ int wmain(int ArgumentCount, wchar_t* Arguments[])
 
     std::printf("\n=== UTF-8 文件路径 ===\n");
     TestUnicodeWicPath(*source);
+
+    std::printf("\n=== 旋转与缩放组合 ===\n");
+    TestRotation();
 
     if (ArgumentCount > 1)
     {

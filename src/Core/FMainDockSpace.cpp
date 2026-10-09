@@ -9,6 +9,7 @@
 #include "Image/FImageExporter.h"
 #include "Image/FImageLoadParams.h"
 #include "Image/FImageLoader.h"
+#include "Image/FImageSampler.h"
 #include "UI/FToast.h"
 #include "UI/FUiIcons.h"
 #include "UI/FUiScale.h"
@@ -29,6 +30,61 @@
 
 namespace
 {
+    FExportPreview MakeExportPreview(
+        const FImageData& Source, const FDisplaySettings& Display, EBayerPattern BayerPattern)
+    {
+        FExportPreview preview;
+        if (!Source.IsValid())
+        {
+            return preview;
+        }
+
+        constexpr int32_t maximumSide = 160;
+        preview.SourceFormat = Source.GetFormat();
+        preview.SourceWidth = Source.GetWidth();
+        preview.SourceHeight = Source.GetHeight();
+        const double scale = std::min(1.0, static_cast<double>(maximumSide)
+            / std::max(preview.SourceWidth, preview.SourceHeight));
+        preview.Width = std::max(1, static_cast<int32_t>(preview.SourceWidth * scale));
+        preview.Height = std::max(1, static_cast<int32_t>(preview.SourceHeight * scale));
+        preview.Rgb.resize(static_cast<size_t>(preview.Width) * preview.Height * 3);
+        const auto context = FImageSampler::MakeContext(Source, Display, BayerPattern);
+
+        // 每个缩略像素取四个样本，工作量只随缩略图大小变化，不转换整张大图。
+        for (int32_t y = 0; y < preview.Height; ++y)
+        {
+            for (int32_t x = 0; x < preview.Width; ++x)
+            {
+                float rgb[3] = {};
+                for (int32_t sy = 0; sy < 2; ++sy)
+                {
+                    for (int32_t sx = 0; sx < 2; ++sx)
+                    {
+                        const int32_t sourceX = std::min(preview.SourceWidth - 1,
+                            static_cast<int32_t>((x + (sx + 0.5) * 0.5) * preview.SourceWidth / preview.Width));
+                        const int32_t sourceY = std::min(preview.SourceHeight - 1,
+                            static_cast<int32_t>((y + (sy + 0.5) * 0.5) * preview.SourceHeight / preview.Height));
+                        FPixelSample sample;
+                        if (!FImageSampler::SamplePixel(Source, sourceX, sourceY, context, sample))
+                        {
+                            return {};
+                        }
+                        for (int32_t channel = 0; channel < 3; ++channel)
+                        {
+                            rgb[channel] += std::clamp(sample.Rgb[channel], 0.0f, 1.0f) * 0.25f;
+                        }
+                    }
+                }
+                const size_t offset = (static_cast<size_t>(y) * preview.Width + x) * 3;
+                for (int32_t channel = 0; channel < 3; ++channel)
+                {
+                    preview.Rgb[offset + channel] = static_cast<uint8_t>(rgb[channel] * 255.0f + 0.5f);
+                }
+            }
+        }
+        return preview;
+    }
+
     /**
      * DockSpace 的标识字符串，兼作**布局版本号**。
      *
@@ -629,6 +685,9 @@ void FMainDockSpace::Initialize(GLFWwindow* MainWindow)
 
     ExportPanel->SetOnExport([this](const FExportSettings& Settings, const FExportRequest& Request) {
         PerformExport(Settings, Request);
+    });
+    ExportPanel->SetOnPreview([this](const FExportSettings& Settings, const FExportRequest& Request) {
+        return PrepareExportPreview(Settings, Request);
     });
 
     // "最近打开"需要本类的状态，通过插槽自己画
@@ -2282,6 +2341,47 @@ std::unique_ptr<FImageData> FMainDockSpace::LoadForExport(const std::string& Pat
     }
 
     return FImageLoaderFactory::LoadImage(Path, params.IsValid() ? &params : nullptr);
+}
+
+bool FMainDockSpace::PrepareExportPreview(const FExportSettings& Settings, const FExportRequest& Request)
+{
+    if (Request.SourcePaths.empty() || AsyncJob.IsRunning() || PendingImageLoad)
+    {
+        return false;
+    }
+
+    // 与实际导出使用相同的来源与参数。AsyncJob 运行期间，文档加载提交会延后，
+    // 确保 LoadedImage 在工作线程采样完成前有效。
+    const FImageLoadParams baseParams = Document->GetParams();
+    const FImageData* loadedImage = nullptr;
+    EBayerPattern bayerPattern = baseParams.BayerPattern;
+    if (Request.bUseLoadedImage)
+    {
+        const FImageDocument* active = GetDisplayedDocument();
+        if (active)
+        {
+            loadedImage = active->GetImageData();
+            bayerPattern = active->GetParams().BayerPattern;
+        }
+    }
+
+    auto preview = std::make_shared<FExportPreview>();
+    return AsyncJob.Start(
+        FLocalization::Text(EUiText::ExportPreviewLoading), 1,
+        [preview, loadedImage, bayerPattern, baseParams, Settings, Request]() {
+            std::unique_ptr<FImageData> loaded;
+            const FImageData* source = loadedImage;
+            if (!Request.bUseLoadedImage)
+            {
+                loaded = LoadForExport(Request.SourcePaths.front(), baseParams);
+                source = loaded.get();
+            }
+            if (source)
+            {
+                *preview = MakeExportPreview(*source, Settings.Display, bayerPattern);
+            }
+        },
+        [this, preview]() { ExportPanel->SetPreview(*preview); });
 }
 
 void FMainDockSpace::PerformExport(const FExportSettings& Settings, const FExportRequest& Request)
