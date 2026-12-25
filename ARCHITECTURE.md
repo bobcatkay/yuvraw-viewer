@@ -55,7 +55,7 @@ Self-describing images prioritize headers. Headerless inputs combine explicit pa
 
 The loading mailbox keeps one running request and one latest pending request. Each new request increments the generation so stale decoding cannot replace a newer image. Background upload creates new textures, issues a fence and flush in the shared context, and hands them to the main thread for zero-wait polling. Mismatched function tables or unavailable shared contexts fall back to background decoding with main-thread upload. CPU pixels and textures change together; the previous image remains visible during loading.
 
-Failed loads keep an editable draft separate from the last successful image. The previous pixels remain available for preview only. An empty workspace accepts the first comparison as its main image.
+If loading fails, the viewer clears the affected slot's canvas, resets its source, and releases its CPU pixels and GPU texture. The Properties panel keeps the file path and settings. Users can adjust the parameters and select **Retry** below the error message. If the comparison image fails to load, the main image remains visible. An empty workspace accepts the first comparison as its main image.
 
 Background difference and export jobs defer new document commits. Workers never operate on ImGui or panel objects. Both inputs use the main image's RGB8 conversion settings for differences. Changing those settings clears the image and statistics. Gain affects only the visualization. The tiled probe and clipboard share a table that subtracts only compatible source channels.
 

@@ -63,7 +63,7 @@ public:
     /**
      * 原子提交后台准备好的文件、参数、CPU 像素与 GPU 纹理。
      *
-     * 成功时一并替换显示设置和资源。失败时旧图只可预览，属性面板编辑独立的失败草稿。
+     * 成功时一并替换显示设置和资源。失败时清空画布，仅保留失败文件信息供编辑与重试。
      */
     bool CommitLoadResult(FImageLoadResult&& Result, const FDisplaySettings* Settings = nullptr);
 

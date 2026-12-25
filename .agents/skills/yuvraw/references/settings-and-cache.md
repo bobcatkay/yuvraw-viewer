@@ -59,7 +59,7 @@ ImGui 布局独立保存在 `%LOCALAPPDATA%\YUVRaw\imgui.ini`，由 `FUiResource
   `%LOCALAPPDATA%\YUVRaw\image-properties.cache`
 - 缓存文件有 magic/version/字段校验，并通过同目录临时文件原子替换；损坏或版本不兼容时忽略，
   不能用坏数据覆盖仍有效的内存缓存
-- 仅归档 `IsValid()` 且参数有效的源文档。失败草稿及其背后的旧图预览均不得写入按文件缓存，也不得覆盖或清除目录历史。
+- 仅归档 `IsValid()` 且参数有效的源文档。加载失败清空槽位后，保留的参数草稿不得写入按文件缓存，也不得覆盖或清除目录历史。
 - 启动只读一次，正常退出前归档当前主图/对比图后写一次；清除缓存、修改容量会立即写盘。
   **切图和逐帧 Render 都不做磁盘 I/O**
 - “设置”模态弹窗可修改容量；“清除数据”默认只清图片属性缓存，取消勾选后同时清除
@@ -84,8 +84,8 @@ ImGui 布局独立保存在 `%LOCALAPPDATA%\YUVRaw\imgui.ini`，由 `FUiResource
 - 同名保存覆盖旧内容并移到最前；下拉框固定按 **Unknown → 自定义预设（新保存优先）→ 内建格式**
   排列，不能为了插入预设修改格式枚举或 `GetDisplayOrder()`。下拉框最多显示 16 行（ImGui 默认
   约 8 行的两倍），高度按当前字体、间距与窗口内边距计算，不能写死像素值
-- 选择预设时先一次性 `SetLoadParams()`，再走单独的预设应用回调触发一次
-  `FMainDockSpace::SubmitPanelToDocument()`；禁止逐字段触发回调，否则会连续排队多次异步重载
+- 选择预设时先一次性 `SetLoadParams()`，再通过与“重试”共用的 `OnSubmitLoadParams` 触发一次
+  `FMainDockSpace::SubmitPanelToDocument()`。不要逐字段触发回调，否则会连续排队多次异步重载。
 - 预设不保存 `FDisplaySettings`：色彩矩阵、原色、传输函数、范围等仍是当前文档独立的显示解释
 - 弹窗遵循其它模态的主视口居中、DPI 缩放、工作区边距、圆角与右下操作区约定；它不新增 Dock 面板，
   因此无需递增 `kDockSpaceId`

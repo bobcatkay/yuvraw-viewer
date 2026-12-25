@@ -1,11 +1,13 @@
 // 用真实加载、纹理、面板回调和 PNG 读回验证跨模块流程。隐藏窗口，不操作用户桌面。
 #include "Core/FMainDockSpace.h"
+#include "Core/FLocalization.h"
 #include "Core/FLogger.h"
 #include "Image/FImageLoader.h"
 #include "gl/FTexture.h"
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <chrono>
 #include <cstdio>
@@ -22,7 +24,10 @@ namespace
     constexpr int kContextMajor = 3;
     constexpr int kContextMinor = 3;
     constexpr int kSide = 4;
+    constexpr int kRgbChannels = 3;
     constexpr int kRgbaChannels = 4;
+    constexpr float kPanelWidth = 960.0f;
+    constexpr float kPanelHeight = 800.0f;
     constexpr int kStrideWords = kSide + 2;
     constexpr int kDepth = 12;
     constexpr uint16_t kSensorValue = 500;
@@ -76,6 +81,50 @@ namespace
         return a->GetWidth() == b->GetWidth() && a->GetHeight() == b->GetHeight() &&
             a->GetPixelDataSize() == b->GetPixelDataSize() &&
             !std::memcmp(a->GetPixelData(), b->GetPixelData(), a->GetPixelDataSize());
+    }
+
+    bool HasEmptyImage(const FImageDocument& Document)
+    {
+        // 只判断 IsValid() 会漏掉被失败标志遮住的旧像素和纹理。
+        const auto& params = Document.GetParams();
+        return !Document.IsValid() && !Document.GetImageData() && !Document.GetTextureData() &&
+            Document.GetFilePath().empty() && Document.GetFileSize() == 0 &&
+            params.Format == EImageFormat::Unknown && params.Width == 0 && params.Height == 0 &&
+            params.Stride == 0 && Document.GetDisplaySettings().ExposureStops == FDisplaySettings{}.ExposureStops;
+    }
+
+    bool HasOnlyFailedDraft(const FImageDocument& Document, const std::string& Path)
+    {
+        const auto& edit = Document.GetEditSource();
+        const auto file = fs::u8path(Path);
+        return HasEmptyImage(Document) && Document.HasFailedLoad() && !Document.GetLastError().empty() &&
+            edit.FilePath == Path && edit.FileSize == (fs::exists(file) ? fs::file_size(file) : 0);
+    }
+
+    template<typename TPanel>
+    ImGuiWindow* RenderPanel(TPanel& Panel, EUiText Title)
+    {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(kPanelWidth, kPanelHeight));
+        Panel.Render();
+        ImGui::Render();
+        auto* window = ImGui::FindWindowByName(FLocalization::WindowTitle(Title));
+        if (!window || !window->Active || window->Collapsed)
+        {
+            throw std::runtime_error("Expected an active panel");
+        }
+        return window;
+    }
+
+    bool DrawsImage(FImageViewer& Viewer)
+    {
+        // 查看器通过自定义绘制回调提交纹理；空画布仍有提示文字，不能只看顶点数。
+        auto* window = RenderPanel(Viewer, EUiText::ImageViewer);
+        for (const auto& command : window->DrawList->CmdBuffer)
+        {
+            if (command.UserCallback && command.UserCallback != ImDrawCallback_ResetRenderState) return true;
+        }
+        return false;
     }
 }
 
@@ -190,15 +239,19 @@ struct FDocumentWorkflowTest
                   SamePixels(outputs[reversed ? 0 : 1], original), "Batch collision preserves input in both orders");
         }
 
-        // 模态窗口打开后切换文档，旧请求必须整体拒绝。
+        // 换图成功或失败都必须拒绝先前弹窗中的预览与导出请求。
+        auto checkStaleDialog = [&]() {
+            const bool queued = panel.OnPreview(panel.Settings, panel.Request);
+            Wait(app);
+            Check(queued && !panel.PreviewTexture, "Stale export dialog cannot preview pixels");
+            panel.OnExport(panel.Settings, panel.Request);
+            Check(!app.AsyncJob.IsRunning() && panel.Result.bHasError && panel.Result.OutputPaths.empty(),
+                  "Stale export dialog is rejected");
+        };
         app.RequestExportCurrentImage();
         app.OpenPath(original);
         Wait(app);
-        const bool queued = panel.OnPreview(panel.Settings, panel.Request);
-        Wait(app);
-        Check(queued && !panel.PreviewTexture, "Stale export dialog cannot preview replacement pixels");
-        panel.OnExport(panel.Settings, panel.Request);
-        Check(!app.AsyncJob.IsRunning() && panel.Result.bHasError, "Stale export dialog is rejected");
+        checkStaleDialog();
 
         for (bool picker : {false, true})
         {
@@ -214,8 +267,8 @@ struct FDocumentWorkflowTest
         app.ImageConfigCache.Clear();
         app.OpenComparePath(second);
         Wait(app);
-        Check(compare.HasFailedLoad() && app.GetTargetDocument() == &compare &&
-              compare.GetEditSource().FilePath == second && !app.ImageViewer->IsSideBySide(),
+        Check(HasOnlyFailedDraft(compare, second) && app.GetTargetDocument() == &compare &&
+              main.IsValid() && app.GetDisplayedDocument() == &main && !app.ImageViewer->IsSideBySide(),
               "Failed comparison is editable before tiling");
         app.PropertyPanel->SetLoadParams(params);
         app.SubmitPanelToDocument();
@@ -238,27 +291,132 @@ struct FDocumentWorkflowTest
         Check(!app.ComparePanel->GetStats().bValid && !app.DiffDocument->IsValid() &&
               app.GetDisplayedDocument() == &main, "Display changes invalidate stats, image and export target");
 
+        const auto* remainingPixels = compare.GetImageData();
+        const auto* remainingTexture = compare.GetTextureData();
         app.OpenPath(broken.u8string());
         Wait(app);
         panel.bRequestOpen = false;
         app.RequestExportCurrentImage();
         app.ComputeDiff(1);
-        Check(!panel.bRequestOpen && !app.AsyncJob.IsRunning() && main.GetFilePath() == original &&
-              main.GetEditSource().FilePath == broken.u8string() && !main.IsValid() &&
-              main.GetDisplaySettings().ExposureStops == 1, "Failed main retains only the prior preview");
+        Check(!panel.bRequestOpen && !app.AsyncJob.IsRunning() && HasOnlyFailedDraft(main, broken.u8string()) &&
+              app.GetDisplayedDocument() == &main && !app.ImageViewer->IsSideBySide() && compare.IsValid(),
+              "Failed main clears the canvas and blocks export and comparison");
         app.ClearMainDocument();
-        Check(main.IsValid() && main.GetFilePath() == second && !compare.IsValid(),
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == second && main.GetImageData() == remainingPixels &&
+              main.GetTextureData() == remainingTexture && HasEmptyImage(compare) && !compare.HasFailedLoad(),
               "Closing failed main promotes only the correct comparison");
         app.OpenComparePath(original);
         Wait(app);
+        Check(compare.IsValid() && compare.GetFilePath() == original, "Comparison ready before replacement");
         app.OpenComparePath(broken.u8string());
         Wait(app);
         app.ComputeDiff(1);
-        Check(compare.HasFailedLoad() && compare.GetFilePath() == original && !app.AsyncJob.IsRunning() &&
-              !app.ImageViewer->IsSideBySide(), "Failed replacement cannot compare stale pixels");
+        Check(HasOnlyFailedDraft(compare, broken.u8string()) && !app.AsyncJob.IsRunning() &&
+              !app.ImageViewer->IsSideBySide() && app.GetTargetDocument() == &compare &&
+              app.GetDisplayedDocument() == &main && main.IsValid() && main.GetFilePath() == second &&
+              main.GetImageData() == remainingPixels && main.GetTextureData() == remainingTexture,
+              "Failed comparison clears only its own image and keeps the main image visible");
+        const auto compareError = compare.GetLastError();
         app.ClearMainDocument();
-        Check(!main.IsValid() && main.GetEditSource().FilePath == broken.u8string() &&
-              main.GetFilePath() == original, "Closing main preserves the draft separately from preview");
+        Wait(app);
+        Check(HasOnlyFailedDraft(main, broken.u8string()) && main.GetLastError() == compareError &&
+              app.GetTargetDocument() == &main && HasEmptyImage(compare) && !compare.HasFailedLoad() &&
+              compare.GetLastError().empty(), "Closing main promotes the failed draft without any pixels");
+
+        // 仅在本次测试的临时目录构造文本，走文件浏览器真实的选中回调。
+        const auto ini = Root / "desktop.ini";
+        std::ofstream(ini, std::ios::binary) << "[test]\ncaption=fixture\n";
+        app.OpenPath(original);
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == original && DrawsImage(*app.ImageViewer),
+              "PNG drawn before selecting desktop.ini");
+        const auto oldTexture = main.GetTextureData()->GetTexture(0)->GetID();
+        app.RequestExportCurrentImage();
+        Check(panel.Request.LoadedImage.lock().get() == main.GetImageData(), "Dialog bound to the visible PNG");
+        Check(app.OpenFileExplorerSelection(ini.u8string()), "File selection targets the main document");
+        Wait(app);
+        Check(fs::file_size(ini) > 0 && HasOnlyFailedDraft(main, ini.u8string()) && app.GetDisplayedDocument() == &main &&
+              app.GetTargetDocument() == &main && !main.GetEditSource().IsSelfDescribing() &&
+              app.PropertyPanel->GetSelectedFormat() == main.GetEditSource().Params.Format,
+              "Selecting desktop.ini clears the PNG and keeps its failed request editable");
+        Check(!glIsTexture(oldTexture) && !DrawsImage(*app.ImageViewer),
+              "Previous PNG texture released and no image draw submitted");
+        checkStaleDialog();
+
+        // 无尺寸文件名配合显式错误 stride，保证失败与自动猜测、目录历史无关。
+        const auto retry = Root / "retry.raw";
+        fs::copy_file(fs::u8path(first), retry);
+        app.OpenPath(original);
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == original, "PNG ready before invalid RAW stride");
+        auto incorrect = params;
+        incorrect.Stride *= 2;
+        app.OpenPathWithParams(retry.u8string(), incorrect);
+        Wait(app);
+        Check(HasOnlyFailedDraft(main, retry.u8string()) && app.GetTargetDocument() == &main &&
+              main.GetEditSource().Params.Stride == incorrect.Stride &&
+              app.PropertyPanel->GetSelectedStride() == incorrect.Stride,
+              "Failed RAW keeps the attempted stride in the property panel");
+        app.PropertyPanel->SetStride(params.Stride);
+        app.SubmitPanelToDocument();
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == retry.u8string() && !main.HasFailedLoad() &&
+              main.GetLastError().empty() && main.GetImageData()->GetStride() == params.Stride &&
+              main.GetImageData()->GetSourceBitDepth() == kDepth && app.GetDisplayedDocument() == &main,
+              "Correcting only the stride retries the failed RAW and restores the canvas");
+
+        // 使用独立 ImGui 上下文触发真实的重试按钮，验证自描述文件的只读字段不会禁用重试。
+        const auto restored = Root / "restored.png";
+        app.OpenFileExplorerSelection(restored.u8string());
+        Wait(app);
+        Check(HasOnlyFailedDraft(main, restored.u8string()) && app.GetTargetDocument() == &main,
+              "Selecting a missing file clears the previous RAW");
+        fs::copy_file(fs::u8path(original), restored);
+        auto* properties = RenderPanel(*app.PropertyPanel, EUiText::Properties);
+        ImGui::ActivateItemByID(properties->GetID(FLocalization::Text(EUiText::RetryLoad)));
+        RenderPanel(*app.PropertyPanel, EUiText::Properties);
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == restored.u8string() && main.GetLastError().empty() &&
+              DrawsImage(*app.ImageViewer), "Retry button restores PNG rendering without changing parameters");
+
+        // 显式参数在检查文件存在性之前就应纳入草稿，否则文件恢复后会丢失 padding 和有效位深。
+        const auto missing = Root / "missing.raw";
+        auto hasExplicitDraft = [&](const FImageDocument& document) {
+            const auto& draft = document.GetEditSource().Params;
+            return HasOnlyFailedDraft(document, missing.u8string()) && draft.Format == params.Format &&
+                draft.Width == params.Width && draft.Height == params.Height && draft.Stride == params.Stride &&
+                draft.BitsPerPixel == params.BitsPerPixel && draft.BayerPattern == params.BayerPattern;
+        };
+        app.OpenPathWithParams(missing.u8string(), params);
+        Wait(app);
+        Check(hasExplicitDraft(main) && app.PropertyPanel->GetSelectedStride() == params.Stride,
+              "Missing RAW keeps explicit parameters in the asynchronous workflow");
+        FImageDocument sync;
+        Check(sync.Open(original) && !sync.OpenWithParams(missing.u8string(), params) && hasExplicitDraft(sync),
+              "Missing RAW clears the synchronous document and keeps explicit parameters");
+        fs::copy_file(fs::u8path(first), missing);
+        app.SubmitPanelToDocument();
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == missing.u8string() && main.GetLastError().empty() &&
+              main.GetImageData()->GetStride() == params.Stride && main.GetImageData()->GetSourceBitDepth() == kDepth,
+              "Retry restores the missing RAW with the original explicit parameters");
+        Check(sync.Reload() && sync.IsValid() && sync.GetFilePath() == missing.u8string() &&
+              sync.GetLastError().empty() && sync.GetImageData()->GetStride() == params.Stride &&
+              sync.GetImageData()->GetSourceBitDepth() == kDepth, "Synchronous retry restores the missing RAW");
+
+        // 文件不可读时也能从文件名回填自动识别的布局，无需先手工修改属性。
+        const auto named = Root / "missing_4x4_RGB24.bin";
+        app.OpenFileExplorerSelection(named.u8string());
+        Wait(app);
+        const auto detected = app.PropertyPanel->GetLoadParams();
+        Check(HasOnlyFailedDraft(main, named.u8string()) && detected.Format == EImageFormat::RGB8 &&
+              detected.Width == kSide && detected.Height == kSide, "Missing file keeps filename hints for retry");
+        std::ofstream(named, std::ios::binary) << std::string(kSide * kSide * kRgbChannels, '\0');
+        app.SubmitPanelToDocument();
+        Wait(app);
+        Check(main.IsValid() && main.GetFilePath() == named.u8string() &&
+              main.GetImageData()->GetFormat() == EImageFormat::RGB8, "Retry uses the detected layout");
     }
 };
 
@@ -282,6 +440,13 @@ int main()
     glfwMakeContextCurrent(window);
     if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress))) return 1;
     ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(kPanelWidth, kPanelHeight);
+    // 无窗口后端时显式创建字体图集，让面板可以正常排版和接收激活事件。
+    unsigned char* pixels = nullptr;
+    int atlasWidth = 0, atlasHeight = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasWidth, &atlasHeight);
     FImageLoaderFactory::InitializeDefaultLoaders();
     int code = 0;
     try

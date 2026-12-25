@@ -42,7 +42,7 @@ BMP 的字节交给了 `FRawImageLoader`。所以工厂的分发规则 0 是"自
 `ParseImageInfoFromFilename` 见到 `photo_1920x1080.png` 会返回 NV21。
 
 UI 侧 `FPropertyPanel::SetParamsEditable(false)` 把格式/分辨率/stride/位深/Bayer 整体置灰，
-由 `SyncPanelFromDocument()` 按 `FImageDocument::IsSelfDescribing()` 设置。
+`SyncPanelFromDocument()` 按 `GetEditSource().IsSelfDescribing()` 判定，包括加载失败后保留的文件。
 
 ### 加载失败必须让用户看见
 
@@ -63,18 +63,18 @@ RAW、WIC、DNG 分别处理尺寸超限、截断/解码失败及分配异常；
 才能报告未安装或跳过测试，不能把任意解码失败当作缺少 codec。
 公共回归及合成素材见仓库 `docs/PUBLIC_FIXTURES.md`。
 
-解码和纹理创建都成功后，`FImageDocument::CommitLoadResult()` 才会替换 `Source`、
-只读像素与纹理。失败时独立保存 `FailedLoad` 的路径、加载参数、显示设置、文件大小，
-并通过 `LastError` 和 `OnChanged` 回填属性面板。旧图保留原身份，画布标注为上次预览。
-此时 `IsValid()` 为假，不能凭非空像素指针允许导出、比较、统计或归档。
+加载期间可继续显示上一张图。解码与纹理创建都成功后，`FImageDocument::CommitLoadResult()`
+一并提交新来源、像素和纹理。加载失败时重置目标槽位的 `Source`、`ImageData` 和 `TextureData`，
+清空对应画布。`FailedLoad` 保留失败文件的路径、加载参数、显示设置和文件大小，`LastError` 保存错误原因。
+`OnChanged` 通知属性面板回填草稿。此时该槽位的 `IsValid()` 为假，不可用于导出、比较、统计或归档。
 
 同理，属性面板常驻显示 **文件大小 / 按当前参数算出的图像大小**，两者不等时给出橙色提示
 （含差了多少字节）。猜无头格式参数时这是最强的一条线索：
 `texture_output_format1_384x2880.yuv` 是 4423680 字节，按 NV21 384x2880 只有 1658880，
 一眼就能看出格式猜错了（它其实是 RGBA8，`format1` = Android `PixelFormat.RGBA_8888`）。
 
-属性面板回填与重试均取 `GetEditSource()`，优先使用失败草稿。此时 `SetImageData()`
-传空指针，不得从旧像素倒推失败文件的格式或尺寸。重试成功后清除草稿。
+属性面板按 `GetEditSource()` 回填失败草稿，向 `SetImageData()` 传空指针。错误信息下的“重试”
+通过 `OnSubmitLoadParams` 将当前参数重新提交到原槽位，即使参数未变也可重试。成功后清除草稿。
 
 ### EXIF 与其它图像元数据
 

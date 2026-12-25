@@ -308,15 +308,8 @@ void FPropertyPanel::RenderTargetSelector()
 
 void FPropertyPanel::SetImageData(const FImageData* ImageData)
 {
+    // 加载失败时没有像素，格式、尺寸、行跨度和位深仍由 SetLoadParams 从失败草稿回填。
     CurrentImageData = ImageData;
-
-    // 格式/分辨率/stride 一律以**加载参数**为准（调用方在此之前已经用
-    // SetFormat/SetResolution/SetStride 填过），这里不再从图像数据倒推。
-    //
-    // 曾经在这里回写过：加载失败时 ImageData 还是上一幅图，会把用户刚填的分辨率
-    // 悄悄改回旧值，看起来就像输入框"自己跳回去了"。
-    // 位深同样必须以加载参数为准。Reload 失败时文档会保留上一幅 ImageData，
-    // 从旧图回写会让新格式的固定/可选布局状态显示错误。
 }
 
 void FPropertyPanel::SetLoadParams(const FImageLoadParams& Params)
@@ -389,9 +382,9 @@ void FPropertyPanel::SetOnSampleAlignmentChanged(
     OnSampleAlignmentChanged = Callback;
 }
 
-void FPropertyPanel::SetOnFormatPresetApplied(std::function<void()> Callback)
+void FPropertyPanel::SetOnSubmitLoadParams(std::function<void()> Callback)
 {
-    OnFormatPresetApplied = Callback;
+    OnSubmitLoadParams = Callback;
 }
 
 void FPropertyPanel::SetOnTargetChanged(std::function<void(EPropertyTarget)> Callback)
@@ -438,6 +431,12 @@ void FPropertyPanel::RenderImageInfo()
         ImGui::TextWrapped("%s", SourceFile.c_str());
         ImGui::TextWrapped("%s", FLocalization::Translate(LoadError.c_str()));
         ImGui::PopStyleColor();
+
+        // 自描述图片的格式字段只读，文件恢复后也应能按原路径直接重试。
+        if (OnSubmitLoadParams && ImGui::Button(FLocalization::Text(EUiText::RetryLoad)))
+        {
+            OnSubmitLoadParams();
+        }
     }
 }
 
@@ -567,9 +566,9 @@ void FPropertyPanel::RenderFormatSelector()
                 SetLoadParams(preset.Params);
                 SelectedFormatPresetName = preset.Name;
 
-                if (OnFormatPresetApplied)
+                if (OnSubmitLoadParams)
                 {
-                    OnFormatPresetApplied();
+                    OnSubmitLoadParams();
                 }
             }
 

@@ -1563,12 +1563,6 @@ void FImageViewer::RenderImage()
     {
         primaryLabel = FLocalization::Text(EUiText::MainImage);
     }
-    else if (Document->HasFailedLoad())
-    {
-        singleImageFileName = GetDocumentFileName(Document);
-        primaryLabel = singleImageFileName.c_str();
-        primaryIdentityLabel = FLocalization::Text(EUiText::PreviousPreview);
-    }
     else if (bSingleImageSwitchEnabled)
     {
         singleImageFileName = GetDocumentFileName(Document);

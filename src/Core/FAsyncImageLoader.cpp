@@ -163,18 +163,28 @@ namespace
         return params;
     }
 
-    FImageLoadResult DecodeRequest(
-        FImageLoadRequest Request,
-        const FContinuePredicate& ShouldContinue)
+    FImageLoadResult MakeInitialResult(const FImageLoadRequest& Request)
     {
-        const auto workerStart = std::chrono::steady_clock::now();
-
         FImageLoadResult result;
         result.RequestId = Request.RequestId;
         result.Target = Request.Target;
         result.TextureLoadOptions = Request.TextureLoadOptions;
         result.FilePath = Request.FilePath;
         result.AttemptCount = static_cast<int32_t>(Request.Attempts.size());
+        // 文件可能在选中后消失。即使未进入解码循环，失败草稿也要与面板回填的最后一组候选匹配。
+        if (!Request.Attempts.empty() && Request.Attempts.back().Mode == EImageLoadMode::Explicit)
+        {
+            result.Params = Request.Attempts.back().Params;
+        }
+        return result;
+    }
+
+    FImageLoadResult DecodeRequest(
+        FImageLoadRequest& Request,
+        const FContinuePredicate& ShouldContinue)
+    {
+        const auto workerStart = std::chrono::steady_clock::now();
+        FImageLoadResult result = MakeInitialResult(Request);
         result.Timings.QueueWaitMilliseconds = Request.EnqueuedAt.time_since_epoch().count() != 0
             ? ToMilliseconds(workerStart - Request.EnqueuedAt)
             : 0;
@@ -189,6 +199,12 @@ namespace
 
         if (!bRegularFile)
         {
+            // 文件尚不可读时仍可从文件名恢复裸图的格式和尺寸，方便原地重试。
+            if (Request.Attempts.empty() || Request.Attempts.back().Mode == EImageLoadMode::Automatic)
+            {
+                result.Params = ResolveAutomaticParams(
+                    Request.FilePath, 0, FImageLoaderFactory::IsSelfDescribingFile(Request.FilePath));
+            }
             result.LastError = FLocalization::Text(EUiText::FileNoLongerExists);
             result.Timings.InspectionMilliseconds =
                 ToMilliseconds(std::chrono::steady_clock::now() - inspectionStart);
@@ -704,23 +720,19 @@ private:
 
             FReadyResult ready;
             const uint64_t requestId = request.RequestId;
-            const EImageLoadTarget requestTarget = request.Target;
-            const std::string requestPath = request.FilePath;
             const auto requestStart = std::chrono::steady_clock::now();
 
             try
             {
                 ready.Result = DecodeRequest(
-                    std::move(request),
+                    request,
                     [this, requestId]() {
                         return IsLatest(requestId);
                     });
             }
             catch (const std::exception& exception)
             {
-                ready.Result.RequestId = requestId;
-                ready.Result.Target = requestTarget;
-                ready.Result.FilePath = requestPath;
+                ready.Result = MakeInitialResult(request);
                 ready.Result.LastError = FLocalization::Text(EUiText::BackgroundDecodeException);
                 LOGE(
                     "AsyncImageLoader",
@@ -730,9 +742,7 @@ private:
             }
             catch (...)
             {
-                ready.Result.RequestId = requestId;
-                ready.Result.Target = requestTarget;
-                ready.Result.FilePath = requestPath;
+                ready.Result = MakeInitialResult(request);
                 ready.Result.LastError = FLocalization::Text(EUiText::BackgroundDecodeUnknownException);
                 LOGE(
                     "AsyncImageLoader",
@@ -981,13 +991,10 @@ FImageLoadResult FAsyncImageLoader::DecodeOnCallingThread(FImageLoadRequest Requ
     }
 
     const uint64_t requestId = Request.RequestId;
-    const EImageLoadTarget target = Request.Target;
-    const std::string filePath = Request.FilePath;
-    const int32_t attemptCount = static_cast<int32_t>(Request.Attempts.size());
 
     try
     {
-        return DecodeRequest(std::move(Request), FContinuePredicate());
+        return DecodeRequest(Request, FContinuePredicate());
     }
     catch (const std::exception& exception)
     {
@@ -1005,11 +1012,7 @@ FImageLoadResult FAsyncImageLoader::DecodeOnCallingThread(FImageLoadRequest Requ
             static_cast<unsigned long long>(requestId));
     }
 
-    FImageLoadResult result;
-    result.RequestId = requestId;
-    result.Target = target;
-    result.FilePath = filePath;
-    result.AttemptCount = attemptCount;
+    FImageLoadResult result = MakeInitialResult(Request);
     result.LastError = FLocalization::Text(EUiText::SynchronousDecodeException);
     return result;
 }

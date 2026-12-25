@@ -8,18 +8,8 @@
 #include "FUserSettings.h"
 #include "Util.h"
 
-#include <filesystem>
-#include <exception>
-
 namespace
 {
-    bool IsRegularFile(const std::string& FilePath)
-    {
-        std::error_code ec;
-        return !FilePath.empty() &&
-            std::filesystem::is_regular_file(std::filesystem::u8path(FilePath), ec);
-    }
-
     FImageLoadAttempt MakeAutomaticAttempt(const char* Source)
     {
         FImageLoadAttempt attempt;
@@ -49,9 +39,8 @@ FImageDocument::~FImageDocument()
 
 bool FImageDocument::Open(const std::string& InFilePath)
 {
-    if (!IsRegularFile(InFilePath))
+    if (InFilePath.empty())
     {
-        LOGE("Open", "Not a regular file: %s", InFilePath.c_str());
         return false;
     }
 
@@ -74,9 +63,8 @@ bool FImageDocument::Open(const std::string& InFilePath)
 
 bool FImageDocument::OpenWithParams(const std::string& InFilePath, const FImageLoadParams& InParams)
 {
-    if (!IsRegularFile(InFilePath))
+    if (InFilePath.empty())
     {
-        LOGE("OpenWithParams", "Not a regular file: %s", InFilePath.c_str());
         return false;
     }
 
@@ -142,6 +130,8 @@ bool FImageDocument::CommitLoadResult(FImageLoadResult&& Result, const FDisplayS
     }
     else
     {
+        // 参数已保存在 next。先移除旧来源、像素和纹理，再一次性通知面板显示可重试的失败信息。
+        Clear();
         FailedLoad = std::move(next);
         LastError = std::move(Result.LastError);
         if (LastError.empty())

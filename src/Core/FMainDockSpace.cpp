@@ -703,7 +703,7 @@ void FMainDockSpace::Initialize(GLFWwindow* MainWindow)
     PropertyPanel->SetOnByteOrderChanged([this](EByteOrder) { SubmitPanelToDocument(); });
     PropertyPanel->SetOnSampleAlignmentChanged(
         [this](ESampleAlignment) { SubmitPanelToDocument(); });
-    PropertyPanel->SetOnFormatPresetApplied(
+    PropertyPanel->SetOnSubmitLoadParams(
         [this]() { SubmitPanelToDocument(); });
 
     PropertyPanel->SetOnDisplaySettingsChanged([this](const FDisplaySettings& Settings) {
@@ -962,6 +962,16 @@ FImageDocument* FMainDockSpace::GetTargetDocument() const
 
 void FMainDockSpace::OnDocumentChanged(FImageDocument* ChangedDocument)
 {
+    // 浏览器只标记已成功打开的文件，失败后的空路径会移除上一张图的标记。
+    if (ChangedDocument == CompareDocument.get())
+    {
+        FileExplorer->SetCompareFilePath(ChangedDocument->GetFilePath());
+    }
+    else
+    {
+        FileExplorer->SetMainFilePath(ChangedDocument->GetFilePath());
+    }
+
     if (ChangedDocument == GetTargetDocument())
     {
         SyncPanelFromDocument();
@@ -1014,7 +1024,7 @@ void FMainDockSpace::CacheDocumentConfiguration(FImageDocument* Target)
         return;
     }
 
-    // 失败草稿及其背后的预览都不应覆盖已有的文件缓存或目录历史。
+    // 只归档有效文档，失败的加载参数不得覆盖文件缓存或目录历史。
     if (!Target->IsValid()
         || !Target->GetLastError().empty()
         || !Target->GetParams().IsValid())
@@ -1292,19 +1302,10 @@ void FMainDockSpace::CompleteImageLoad(FImageLoadResult Result)
     const bool bSharedUploadUsed = Result.bSharedUploadUsed;
     const FImageLoadTimings timings = Result.Timings;
     InvalidateDifference();
+    // 重试会从当前槽位读取视图。即使解码失败，也不能沿用上一张图的旋转或平移。
+    ImageViewer->SetViewSettings(target, configuration.ViewSettings);
     if (bPrepared)
     {
-        ImageViewer->SetViewSettings(target, configuration.ViewSettings);
-
-        if (pending.Target == EImageLoadTarget::Compare)
-        {
-            FileExplorer->SetCompareFilePath(Result.FilePath);
-        }
-        else
-        {
-            FileExplorer->SetMainFilePath(Result.FilePath);
-        }
-
         // 请求入队时已拍下文件选择发生时的查看目标。主图在平铺模式下换代时
         // 不能再无条件退回单图，否则文件浏览器连续切图会破坏当前对比上下文。
         ComparePanel->SetViewTarget(pending.SuccessViewTarget);
@@ -1489,23 +1490,10 @@ void FMainDockSpace::OpenMainPath(
 
     const std::filesystem::path nativePath = std::filesystem::u8path(Path);
 
-    if (!std::filesystem::exists(nativePath, ec))
-    {
-        LOGE("OpenPath", "Path does not exist: %s", Path.c_str());
-
-        return;
-    }
-
+    // 目录只切换浏览位置。文件即使已经消失也交给加载器，按请求代际清空画布并回填错误。
     if (std::filesystem::is_directory(nativePath, ec))
     {
         FileExplorer->SetCurrentDirectory(Path);
-
-        return;
-    }
-
-    if (!std::filesystem::is_regular_file(nativePath, ec))
-    {
-        LOGE("OpenPath", "Path is neither file nor directory: %s", Path.c_str());
 
         return;
     }
@@ -1668,10 +1656,8 @@ void FMainDockSpace::OpenPathWithParams(const std::string& Path, const FImageLoa
 
     const std::filesystem::path nativePath = std::filesystem::u8path(Path);
 
-    if (Path.empty() || !std::filesystem::exists(nativePath, ec))
+    if (Path.empty())
     {
-        LOGE("OpenPathWithParams", "Path does not exist: %s", Path.c_str());
-
         return;
     }
 
@@ -1679,12 +1665,6 @@ void FMainDockSpace::OpenPathWithParams(const std::string& Path, const FImageLoa
     {
         FileExplorer->SetCurrentDirectory(Path);
 
-        return;
-    }
-
-    if (!std::filesystem::is_regular_file(nativePath, ec))
-    {
-        LOGE("OpenPathWithParams", "Path is not a regular file: %s", Path.c_str());
         return;
     }
 
@@ -1794,11 +1774,8 @@ bool FMainDockSpace::OpenComparePathInternal(
 {
     std::error_code ec;
 
-    if (Path.empty() ||
-        !std::filesystem::is_regular_file(std::filesystem::u8path(Path), ec))
+    if (Path.empty() || std::filesystem::is_directory(std::filesystem::u8path(Path), ec))
     {
-        LOGE("OpenComparePath", "Not a regular file: %s", Path.c_str());
-
         return false;
     }
 

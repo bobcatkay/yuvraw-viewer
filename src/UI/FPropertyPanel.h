@@ -163,11 +163,9 @@ public:
         std::function<void(ESampleAlignment)> Callback);
 
     /**
-     * 用户从“图像格式”下拉框选择自定义预设时触发。
-     *
-     * 预设会一次性改动完整加载参数，单独回调可避免逐字段通知造成多次异步重载。
+     * 应用整套预设或重试失败文件时，使用当前面板参数提交一次加载请求。
      */
-    void SetOnFormatPresetApplied(std::function<void()> Callback);
+    void SetOnSubmitLoadParams(std::function<void()> Callback);
 
     /**
      * 获取当前选择的 stride（第 0 平面每行字节数）
@@ -365,7 +363,7 @@ private:
     std::function<void(EBayerPattern)> OnBayerPatternChanged;
     std::function<void(EByteOrder)> OnByteOrderChanged;
     std::function<void(ESampleAlignment)> OnSampleAlignmentChanged;
-    std::function<void()> OnFormatPresetApplied;
+    std::function<void()> OnSubmitLoadParams;
     std::function<void(EPropertyTarget)> OnTargetChanged;
     std::function<void(const FDisplaySettings&)> OnDisplaySettingsChanged;
 };
