@@ -1,4 +1,4 @@
-// 命令行整数参数的离线自检：拒绝溢出、尾随字符与越界值。
+// 命令行数值参数的离线自检，拒绝溢出、非有限值、尾随字符与越界值。
 #include "Core/FCommandLine.h"
 #include "Image/FImageLimits.h"
 
@@ -23,6 +23,55 @@ namespace
         {
             ++gFailures;
         }
+    }
+
+    void TestDisplayValues()
+    {
+        const auto minimum = FCommandLineOptions::Parse("--exposure -10 --refwhite 10");
+        const auto maximum = FCommandLineOptions::Parse("--exposure +10 --refwhite 1000");
+        Check(u8"曝光、参考白均接受面板上下界",
+              minimum.bHasDisplay && maximum.bHasDisplay &&
+              minimum.Display.ExposureStops == FDisplaySettings::kMinimumExposureStops &&
+              maximum.Display.ExposureStops == FDisplaySettings::kMaximumExposureStops &&
+              minimum.Display.ReferenceWhiteNits == FDisplaySettings::kMinimumReferenceWhiteNits &&
+              maximum.Display.ReferenceWhiteNits == FDisplaySettings::kMaximumReferenceWhiteNits);
+
+        constexpr float kExposure = -1.25f;
+        constexpr float kWhite = 250.5f;
+        const auto valid = FCommandLineOptions::Parse("--exposure -1.25 --refwhite 2.505e2");
+        Check(u8"接受负数曝光与科学计数法参考白",
+              valid.bHasDisplay && valid.Display.ExposureStops == kExposure &&
+              valid.Display.ReferenceWhiteNits == kWhite);
+
+        const FDisplaySettings defaults;
+        const char* invalidCommands[] = {
+            "--refwhite", "--refwhite \"\"", "--refwhite abc", "--refwhite 100nit",
+            "--refwhite nan", "--refwhite +inf", "--refwhite 9.9999999", "--refwhite 1000.00001",
+            "--exposure", "--exposure \"\"", "--exposure 2foo", "--exposure +-1",
+            "--exposure NaN", "--exposure -infinity", "--exposure 1e500", "--exposure 1e-100",
+            "--exposure -10.01", "--exposure 10.0000001"
+        };
+        for (const char* command : invalidCommands)
+        {
+            const auto invalid = FCommandLineOptions::Parse(command);
+            Check((std::string(u8"忽略非法显示参数 ") + command).c_str(),
+                  !invalid.bHasDisplay &&
+                  invalid.Display.ExposureStops == defaults.ExposureStops &&
+                  invalid.Display.ReferenceWhiteNits == defaults.ReferenceWhiteNits);
+        }
+
+        const auto repeated = FCommandLineOptions::Parse(
+            "--exposure -1.25 --refwhite 250.5 --exposure 2foo --refwhite abc");
+        Check(u8"错误的重复参数不覆盖前一次有效值",
+              repeated.bHasDisplay && repeated.Display.ExposureStops == kExposure &&
+              repeated.Display.ReferenceWhiteNits == kWhite);
+
+        const auto missing = FCommandLineOptions::Parse(
+            "--refwhite \"\" \"a frame.raw\" --exposure --refwhite 250.5 --exposure -w 1");
+        Check(u8"空值与缺值不吞掉后续路径、长选项或短选项",
+              missing.PathToOpen == "a frame.raw" && missing.bHasDisplay &&
+              missing.Display.ReferenceWhiteNits == kWhite &&
+              missing.Display.ExposureStops == defaults.ExposureStops && missing.bHasWidth);
     }
 }
 
@@ -188,6 +237,7 @@ int main()
           target.Stride == kExistingStride &&
           target.BitsPerPixel == kExistingBitsPerPixel);
 
+    TestDisplayValues();
     std::printf("\n==================================================\n");
     std::printf(gFailures == 0 ? "全部通过\n" : "%d 项失败\n", gFailures);
 

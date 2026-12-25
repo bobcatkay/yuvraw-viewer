@@ -361,7 +361,7 @@ void FExportPanel::RenderSourceSection()
     }
     else
     {
-        badgeText = FLocalization::Text(EUiText::WaitingSourceInfo);
+        badgeText = FLocalization::Text(bPreviewLoading ? EUiText::WaitingSourceInfo : EUiText::ExportPreviewUnavailable);
     }
 
     const ImVec2 badgeTextSize = ImGui::CalcTextSize(badgeText.c_str());
@@ -486,6 +486,12 @@ void FExportPanel::RenderColorMatrixSection()
         {
             return;
         }
+    }
+    if (SourceFormat == EImageFormat::Unknown && !Request.bUseMainSettings)
+    {
+        ImGui::TextDisabled("%s", FLocalization::Text(
+            bPreviewLoading ? EUiText::WaitingSourceInfo : EUiText::ExportPreviewUnavailable));
+        return;
     }
     const auto format = Request.bUseMainSettings ? Request.MainParams->Format : SourceFormat;
     const bool bEnabled = FImageExporter::NeedsColorMatrix(format, Settings.Format);
@@ -673,7 +679,7 @@ void FExportPanel::RenderResolutionSection()
                 "%.1f %%",
                 ImGuiSliderFlags_AlwaysClamp);
         }
-        else if (Settings.ResizeMode == EExportResizeMode::Width)
+        else if (Settings.ResizeMode == EExportResizeMode::Width && !(bPreviewLoading && SourceWidth == 0))
         {
             ImGui::TableNextRow();
             RenderFormLabel(FLocalization::Text(EUiText::TargetWidth));
@@ -717,7 +723,8 @@ void FExportPanel::RenderResolutionSection()
         }
         else
         {
-            ImGui::TextDisabled(FLocalization::Text(EUiText::WaitingSourceSize));
+            ImGui::TextDisabled("%s", FLocalization::Text(
+                bPreviewLoading ? EUiText::WaitingSourceSize : EUiText::ExportPreviewUnavailable));
         }
 
         ImGui::EndTable();
@@ -930,7 +937,10 @@ void FExportPanel::Render()
 
     ImGui::SameLine();
 
-    const bool bCanExport = !Request.SourcePaths.empty() && OnExport != nullptr;
+    // 首次读取源信息前没有默认目标宽度。缩略图失败后仍可指定宽度或导出其余文件。
+    const bool bCanExport = !Request.SourcePaths.empty() && OnExport != nullptr &&
+        !(bPreviewLoading && SourceWidth == 0) &&
+        (Settings.ResizeMode != EExportResizeMode::Width || Settings.TargetWidth > 0);
     ImGui::BeginDisabled(!bCanExport);
     PushPrimaryButtonStyle();
     const bool bExportClicked = ImGui::Button(

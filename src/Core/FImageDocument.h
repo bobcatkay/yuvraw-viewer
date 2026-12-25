@@ -101,7 +101,12 @@ public:
     const FDisplaySettings& GetDisplaySettings() const { return Source.Display; }
     void SetDisplaySettings(const FDisplaySettings& InDisplay)
     {
-        (FailedLoad ? *FailedLoad : Source).Display = InDisplay;
+        auto& display = (FailedLoad ? *FailedLoad : Source).Display;
+        display = InDisplay;
+        if (ImageData)
+        {
+            display.ConstrainChannelView(ImageData->GetFormat());
+        }
     }
 
     /**

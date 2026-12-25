@@ -563,13 +563,7 @@ void FPropertyPanel::RenderFormatSelector()
 
             if (ImGui::Selectable(preset.Name.c_str(), bSelected))
             {
-                SetLoadParams(preset.Params);
-                SelectedFormatPresetName = preset.Name;
-
-                if (OnSubmitLoadParams)
-                {
-                    OnSubmitLoadParams();
-                }
+                ApplyLoadParams(preset.Params, preset.Name);
             }
 
             if (bSelected)
@@ -987,6 +981,16 @@ void FPropertyPanel::RefreshCandidates()
     }
 }
 
+FImageLoadParams FPropertyPanel::GetCandidateParams(int32_t Width, int32_t Height) const
+{
+    auto candidate = GetLoadParams();
+    candidate.Width = Width;
+    candidate.Height = Height;
+    // 用户刚输入的 0 已表示紧凑排列，回填具体字节数前也应判为相同。
+    candidate.Stride = SelectedStride == 0 ? 0 : GetCompactStride(SelectedFormat, Width);
+    return candidate;
+}
+
 void FPropertyPanel::ApplyCandidate(int32_t Width, int32_t Height)
 {
     if (Width <= 0 || Height <= 0)
@@ -994,25 +998,23 @@ void FPropertyPanel::ApplyCandidate(int32_t Width, int32_t Height)
         return;
     }
 
-    if (Width == SelectedWidth && Height == SelectedHeight)
+    const auto candidate = GetCandidateParams(Width, Height);
+    if (AreLoadParamsEqual(candidate, GetLoadParams()))
     {
         return;
     }
 
-    SelectedWidth = Width;
-    SelectedHeight = Height;
+    ApplyLoadParams(candidate);
+}
 
-    // 候选一律按紧凑排列算出，沿用上一幅图的 padding 只会让它对不上
-    SelectedStride = GetCompactStride(SelectedFormat, SelectedWidth);
-
-    if (OnStrideChanged)
+void FPropertyPanel::ApplyLoadParams(const FImageLoadParams& Params, const std::string& PresetName)
+{
+    // 预设或候选可能同时改变多个字段，全部回填后只提交一次。
+    SetLoadParams(Params);
+    SelectedFormatPresetName = PresetName;
+    if (OnSubmitLoadParams)
     {
-        OnStrideChanged(SelectedStride);
-    }
-
-    if (OnResolutionChanged)
-    {
-        OnResolutionChanged(SelectedWidth, SelectedHeight);
+        OnSubmitLoadParams();
     }
 }
 
@@ -1087,6 +1089,7 @@ void FPropertyPanel::RenderResolutionGuess()
     int32_t pendingHeight = 0;
     EImageFormat pendingFormat = EImageFormat::Unknown;
 
+    const auto current = GetLoadParams();
     bool bHeaderDrawn = false;
 
     for (size_t i = 0; i < Candidates.size(); ++i)
@@ -1106,7 +1109,7 @@ void FPropertyPanel::RenderResolutionGuess()
         char label[64];
         snprintf(label, sizeof(label), "%d x %d##cand%zu", c.Width, c.Height, i);
 
-        const bool bSelected = (c.Width == SelectedWidth && c.Height == SelectedHeight);
+        const bool bSelected = AreLoadParamsEqual(current, GetCandidateParams(c.Width, c.Height));
 
         if (ImGui::Selectable(label, bSelected))
         {
@@ -1383,7 +1386,8 @@ void FPropertyPanel::RenderDisplaySettings()
         return;
     }
 
-    const bool bIsYUV = FImageFormatDesc::IsYUV(CurrentImageData->GetFormat());
+    const auto format = CurrentImageData->GetFormat();
+    const bool bIsYUV = FImageFormatDesc::IsYUV(format);
     const float itemWidth = ImGui::CalcTextSize(kDisplayComboWidthText).x;
 
     // --- YUV 矩阵与数值范围：仅对 YUV 有意义 ---
@@ -1423,43 +1427,27 @@ void FPropertyPanel::RenderDisplaySettings()
     }
 
     // --- 通道隔离 ---
-    const char* yuvChannels[] = { FLocalization::Text(EUiText::FullColor), "Y", "U", "V" };
-    const char* rgbaChannels[] = { FLocalization::Text(EUiText::FullColor), "R", "G", "B", "A" };
-
-    const char** channelNames = bIsYUV ? yuvChannels : rgbaChannels;
-    const int32_t channelCount = bIsYUV
-        ? IM_ARRAYSIZE(yuvChannels) : IM_ARRAYSIZE(rgbaChannels);
-
-    int32_t channelIndex = std::min(static_cast<int32_t>(SelectedDisplay.ChannelView), channelCount - 1);
-
-    ImGui::SetNextItemWidth(itemWidth);
-
-    if (ImGui::Combo(FLocalization::Text(EUiText::DisplayChannel), &channelIndex, channelNames, channelCount))
+    const int32_t channelCount = FDisplaySettings::GetChannelViewCount(format);
+    if (channelCount > 1)
     {
-        SelectedDisplay.ChannelView = static_cast<EChannelView>(channelIndex);
-        NotifyDisplaySettingsChanged();
-    }
+        const char* yuvChannels[] = { FLocalization::Text(EUiText::FullColor), "Y", "U", "V" };
+        const char* rgbaChannels[] = { FLocalization::Text(EUiText::FullColor), "R", "G", "B", "A" };
+        const char** channelNames = bIsYUV ? yuvChannels : rgbaChannels;
+        int32_t channelIndex = static_cast<int32_t>(SelectedDisplay.ChannelView);
 
-    if (ImGui::IsItemHovered())
-    {
-        const EColorModel colorModel =
-            FImageFormatDesc::Get(CurrentImageData->GetFormat()).ColorModel;
+        ImGui::SetNextItemWidth(itemWidth);
 
-        if (bIsYUV)
+        if (ImGui::Combo(FLocalization::Text(EUiText::DisplayChannel), &channelIndex, channelNames, channelCount))
         {
-            ImGui::SetTooltip(FLocalization::Text(EUiText::YuvChannelHelp));
+            SelectedDisplay.ChannelView = static_cast<EChannelView>(channelIndex);
+            NotifyDisplaySettingsChanged();
         }
-        else if (colorModel == EColorModel::Bayer)
+
+        if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip(FLocalization::Text(EUiText::BayerChannelHelp));
-        }
-        else if (colorModel == EColorModel::Gray)
-        {
-            ImGui::SetTooltip(FLocalization::Text(EUiText::GrayscaleChannelHelp));
-        }
-        else
-        {
-            ImGui::SetTooltip(FLocalization::Text(EUiText::RgbChannelHelp));
+            const auto help = bIsYUV ? EUiText::YuvChannelHelp :
+                FImageFormatDesc::IsBayer(format) ? EUiText::BayerChannelHelp : EUiText::RgbChannelHelp;
+            ImGui::SetTooltip(FLocalization::Text(help));
         }
     }
 
@@ -1637,9 +1625,11 @@ void FPropertyPanel::RenderTransferSettings()
 
     ImGui::SetNextItemWidth(kNumberWidth);
 
-    if (ImGui::DragFloat(FLocalization::Text(EUiText::ReferenceWhite), &refWhite, 1.0f, 10.0f, 1000.0f, "%.0f"))
+    if (ImGui::DragFloat(FLocalization::Text(EUiText::ReferenceWhite), &refWhite, 1.0f,
+            FDisplaySettings::kMinimumReferenceWhiteNits, FDisplaySettings::kMaximumReferenceWhiteNits, "%.0f"))
     {
-        SelectedDisplay.ReferenceWhiteNits = std::clamp(refWhite, 10.0f, 1000.0f);
+        SelectedDisplay.ReferenceWhiteNits = std::clamp(refWhite,
+            FDisplaySettings::kMinimumReferenceWhiteNits, FDisplaySettings::kMaximumReferenceWhiteNits);
         NotifyDisplaySettingsChanged();
     }
 
@@ -1715,9 +1705,11 @@ void FPropertyPanel::RenderTransferSettings()
 
     ImGui::SetNextItemWidth(kNumberWidth);
 
-    if (ImGui::DragFloat(FLocalization::Text(EUiText::Exposure), &exposure, 0.1f, -10.0f, 10.0f, "%+.2f"))
+    if (ImGui::DragFloat(FLocalization::Text(EUiText::Exposure), &exposure, 0.1f,
+            FDisplaySettings::kMinimumExposureStops, FDisplaySettings::kMaximumExposureStops, "%+.2f"))
     {
-        SelectedDisplay.ExposureStops = std::clamp(exposure, -10.0f, 10.0f);
+        SelectedDisplay.ExposureStops = std::clamp(exposure,
+            FDisplaySettings::kMinimumExposureStops, FDisplaySettings::kMaximumExposureStops);
         NotifyDisplaySettingsChanged();
     }
 

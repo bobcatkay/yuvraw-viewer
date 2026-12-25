@@ -309,6 +309,9 @@ private:
      */
     void RenderSettingsPopup();
 
+    /// 保存设置后再调整缓存，返回两份文件各自的写入结果对应的提示。
+    EUiText ApplySettingsDraft();
+
     /// 从持久设置重载主题色草稿，同时结束未保存的实时预览。
     void ReloadThemePaletteDraft();
     void SelectThemeColorRole(FUserSettings::EThemeColorRole Role);
@@ -349,6 +352,7 @@ private:
 
     void AddRecentFile(const std::string& Path);
     void PersistRecentFiles();
+    static std::vector<std::string> BuildRecentFileLabels(const std::deque<std::string>& Paths);
     void RenderRecentFilesMenu();
 
     std::unique_ptr<FImageDocument> Document;         ///< 主图

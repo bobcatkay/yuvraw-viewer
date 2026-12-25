@@ -161,8 +161,8 @@ YUVRaw.exe hdr.yuv --format P010 --matrix bt2020 --primaries bt2020 --transfer p
 | `--primaries` | `bt709` / `bt2020` / `p3` / `bt601-525` / `bt601-625` |
 | `--transfer` | `sdr` / `bt1886` / `pq` / `hlg` / `linear` |
 | `--tonemap` | `clip` / `reinhard` / `aces`，SDR 输入转 SDR 输出时固定使用 `clip` |
-| `--refwhite` | 参考白 nit（默认 **203** = BT.2408 图形白，仅 PQ/HLG 有意义） |
-| `--exposure` | 曝光档数 |
+| `--refwhite` | 参考白 10 至 1000 nit，默认 **203**（BT.2408 图形白，仅 PQ/HLG 有意义） |
+| `--exposure` | 曝光 −10 至 +10 档。与参考白一样要求完整、有限且在范围内，非法值不覆盖已有参数 |
 | `--out-of-range` | 打开超范围高亮 |
 | `--no-hdr` | 强制走 SDR 输出，即使显示器支持 HDR |
 
@@ -197,6 +197,7 @@ GPU/CPU 采样比对及可见性；RGB10_A2 用例覆盖低于、等于、超过
 | 色彩管线 · HDR（7 条） | `uOutputMode = 1` 的 scRGB 分支 | 直接调 `ApplyPipeline` | **RGBA16F** FBO |
 
 脚本最后复用 Debug x64 的对象文件，在隐藏窗口运行 `TestDocumentWorkflow`。测试将 APPDATA 和 LOCALAPPDATA 指向本次创建的临时目录，验证失败草稿、对比图重试与关闭、差值失效、导出来源校验、批量避让和带 padding 与多帧 TXT 的 RAW 导出读回。
+该套件还覆盖导出首图真实尺寸、同名最近文件导航、候选提交次数、通道 uniform、平铺交互、设置与缓存分开写入失败后的重试。
 
 HDR 那组必须用 fp16：`uOutputMode = 1` 写出的是扩展 sRGB 编码值，可以 > 1 也可以为负，
 8bit UNORM 会把它钳掉。源固定用 RGB8，这样"非线性 R'G'B'"就等于字节 /255，

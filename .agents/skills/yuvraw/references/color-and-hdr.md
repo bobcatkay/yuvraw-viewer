@@ -10,6 +10,10 @@
 
 ## 色彩管线：三轴正交
 
+`FDisplaySettings::GetChannelViewCount()` 统一给出源格式的通道选项。灰度图只用默认视图，
+仅带 Alpha 的 RGB 格式提供 A。文档提交解码结果或接收显示设置时用 `ConstrainChannelView()`
+校正越界的通道索引，确保重新解释格式、应用预设或恢复旧缓存后下拉框与着色器一致。
+
 `FDisplaySettings` 把色彩描述拆成三个**互不推断**的轴，对齐 ffmpeg 的三个字段：
 
 | 字段 | 对应 ffmpeg | 作用域 |

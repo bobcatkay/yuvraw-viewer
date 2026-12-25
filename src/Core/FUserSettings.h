@@ -185,6 +185,27 @@ namespace FUserSettings
         }
     };
 
+    /// “设置”弹窗的一次提交。四项必须通过同一次 settings.ini 替换一并生效。
+    struct FDialogSettings
+    {
+        FTextureLoadOptions TextureLoadOptions;
+        FLocalization::ELanguage Language = FLocalization::kDefaultLanguage;
+        size_t ImageConfigCacheCapacity = kDefaultImageConfigCacheCapacity;
+        FThemePalette ThemePalette = kDefaultThemePalette;
+
+        bool operator==(const FDialogSettings& Other) const
+        {
+            return Language == Other.Language && ThemePalette == Other.ThemePalette &&
+                ImageConfigCacheCapacity == Other.ImageConfigCacheCapacity &&
+                TextureLoadOptions.bEnableSparseTextures == Other.TextureLoadOptions.bEnableSparseTextures &&
+                TextureLoadOptions.SparseDimensionThreshold == Other.TextureLoadOptions.SparseDimensionThreshold;
+        }
+    };
+
+    FDialogSettings GetDialogSettings();
+    /// 写入失败时保留原有偏好，调用方仍可用同一草稿重试。
+    bool SaveDialogSettings(FDialogSettings Settings);
+
     /// 单图对比切换提示只在最初三次进入该模式时显示。
     inline constexpr uint32_t kSingleImageCompareHintDisplayLimit = 3;
 
@@ -249,19 +270,19 @@ namespace FUserSettings
     /**
      * 保存图片配置缓存容量；超过上限的值会被约束。
      */
-    void SetImageConfigCacheCapacity(size_t Capacity);
+    bool SetImageConfigCacheCapacity(size_t Capacity);
 
     /// 读取当前六项基础主题色。
     FThemePalette GetThemePalette();
 
     /// 保存六项基础主题色并立即落盘。
-    void SetThemePalette(const FThemePalette& Palette);
+    bool SetThemePalette(const FThemePalette& Palette);
 
     /// 读取当前主题高亮色的便捷接口。
     FThemeColor GetThemeAccentColor();
 
     /// 保存主题高亮色的兼容接口。
-    void SetThemeAccentColor(const FThemeColor& Color);
+    bool SetThemeAccentColor(const FThemeColor& Color);
 
     /// 直方图是否把 RGB 与亮度画在同一张图中。
     bool GetHistogramOverlayEnabled();

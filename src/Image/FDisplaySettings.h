@@ -1,6 +1,6 @@
 #pragma once
 
-#include "FImageFormat.h"
+#include "FImageFormatDesc.h"
 
 #include <array>
 #include <cmath>
@@ -95,6 +95,12 @@ struct FRawDisplaySettings
  */
 struct FDisplaySettings
 {
+    // 属性面板与命令行必须接受相同的显示参数范围。
+    static constexpr float kMinimumReferenceWhiteNits = 10.0f;
+    static constexpr float kMaximumReferenceWhiteNits = 1000.0f;
+    static constexpr float kMinimumExposureStops = -10.0f;
+    static constexpr float kMaximumExposureStops = 10.0f;
+
     // --- 三轴色彩描述 ---
 
     /// 矩阵系数（Kr/Kb）。只在 YUV 源上有意义
@@ -153,6 +159,29 @@ struct FDisplaySettings
     // --- 通道隔离 ---
 
     EChannelView ChannelView = EChannelView::Color;
+
+    /** 包含默认视图。Bayer 按插值后的 RGB 分量查看，灰度没有可隔离的其他分量。 */
+    static int32_t GetChannelViewCount(EImageFormat Format)
+    {
+        const auto& desc = FImageFormatDesc::Get(Format);
+        if (desc.Format == EImageFormat::Unknown || desc.ColorModel == EColorModel::Gray)
+        {
+            return 1;
+        }
+
+        const bool bHasAlpha = desc.ColorModel == EColorModel::RGB &&
+            desc.Planes[0].ChannelCount == static_cast<int32_t>(EChannelView::Channel4);
+        return 1 + static_cast<int32_t>(bHasAlpha ? EChannelView::Channel4 : EChannelView::Channel3);
+    }
+
+    void ConstrainChannelView(EImageFormat Format)
+    {
+        const auto index = static_cast<int32_t>(ChannelView);
+        if (index < 0 || index >= GetChannelViewCount(Format))
+        {
+            ChannelView = EChannelView::Color;
+        }
+    }
 
     FRawDisplaySettings Raw;
 };

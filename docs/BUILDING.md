@@ -74,8 +74,8 @@ The existing `tools/Convert-TestImages.ps1` performs batch conversion/analysis f
 | `--primaries` | bt709, bt2020, p3, bt601-525, bt601-625 |
 | `--transfer` | sdr, bt1886, pq, hlg, linear |
 | `--tonemap` | clip, reinhard, aces for SDR output. With `--transfer sdr`, the viewer and exports always use clip. |
-| `--refwhite` | Reference-white luminance in nits |
-| `--exposure` | Exposure stops |
+| `--refwhite` | Reference-white luminance, 10 to 1000 nits inclusive |
+| `--exposure` | Exposure, −10 to +10 stops inclusive |
 | `--out-of-range` | Enable out-of-range highlighting |
 | `--no-hdr` | Force SDR output |
 

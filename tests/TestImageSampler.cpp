@@ -640,6 +640,26 @@ namespace
             noDelta() && tsv.find(u8"Y Limited 8-bit [0–255]\t16\t-\t-\r\n") != std::string::npos
             && tsv.find(u8"R 8-bit [0–255]\t-\t100\t-\r\n") != std::string::npos
             && tsv.find(u8"A 8-bit [0–255]\t-\t255\t-\r\n") != std::string::npos);
+
+        FPixelSample valid, missing;
+        CheckCondition(u8"非重叠区仅大图能取样",
+            FImageSampler::SamplePixel(nv12, 1, 1, mainDisplay, kPattern, valid) &&
+            !FImageSampler::SamplePixel(rgba, 1, 1, compareDisplay, kPattern, missing));
+        const FProbeTable::FSource source{valid, FImageFormatDesc::Get(nv12.GetFormat()), mainDisplay, kPattern};
+        for (const auto side : { FProbeTable::MainValue, FProbeTable::CompareValue })
+        {
+            const bool main = side == FProbeTable::MainValue;
+            table.BuildPartial(source, side, main ? "large" : "small", main ? "small" : "large");
+            tsv.clear();
+            table.AppendTsv(tsv);
+            CheckCondition(u8"互换大小图后保留文件身份和有效码值，越界侧不计算差值",
+                tsv.find(main ? "File\tlarge\tsmall\t-\r\n" : "File\tsmall\tlarge\t-\r\n") != std::string::npos &&
+                tsv.find(main ? u8"Y Limited 8-bit [0–255]\t16\t-\t-\r\n" :
+                                u8"Y Limited 8-bit [0–255]\t-\t16\t-\r\n") != std::string::npos &&
+                table.Rows.back()[main ? FProbeTable::CompareValue : FProbeTable::MainValue] == "Out of bounds" &&
+                std::all_of(table.Rows.begin(), table.Rows.end(),
+                    [](const auto& Row) { return Row[FProbeTable::Difference] == "-"; }));
+        }
         build(p010, nv12);
         CheckCondition(u8"P010 与 NV12 同名分量量程不同",
             noDelta() && tsv.find(u8"Y Limited 10-bit [0–1023]\t800\t-\t-\r\n") != std::string::npos

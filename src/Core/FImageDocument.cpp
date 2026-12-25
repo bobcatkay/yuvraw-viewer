@@ -120,6 +120,8 @@ bool FImageDocument::CommitLoadResult(FImageLoadResult&& Result, const FDisplayS
     if (bPrepared)
     {
         next.Display = Result.ResolveDisplay(next.Display);
+        // 格式切换、应用预设和缓存恢复都以最终解码格式为准，加载期间不改变旧图的通道。
+        next.Display.ConstrainChannelView(Result.ImageData->GetFormat());
         // CPU 与 GPU 两份资源在主线程同一临界点替换；渲染回调在本帧稍后看到的
         // 要么全是旧资源，要么全是新资源，不会出现路径/像素/纹理跨代混搭。
         ImageData = std::move(Result.ImageData);

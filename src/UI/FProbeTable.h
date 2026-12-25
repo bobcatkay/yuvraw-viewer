@@ -74,6 +74,23 @@ struct FProbeTable
         Rows.push_back({ "SDR RGB8", FormatHex(Main.Sample), FormatHex(Compare.Sample), "-" });
     }
 
+    // 非重叠区仍用平铺表格。空侧既没有原始码值，也没有可用于显示或计算差值的 RGB。
+    void BuildPartial(const FSource& Source, EColumn Side,
+                      const std::string& MainFile, const std::string& CompareFile)
+    {
+        Rows.clear();
+        bHasUnpairedChannels = false;
+        Rows.push_back({ FLocalization::Text(EUiText::File), MainFile, CompareFile, "-" });
+        for (int32_t i = 0; i < Source.Sample.Count; ++i)
+        {
+            Rows.push_back({ Label(Source, i), "-", "-", "-" });
+            Rows.back()[Side] = std::to_string(Source.Sample.Values[i]);
+        }
+        Rows.push_back({ "SDR RGB8", "-", "-", "-" });
+        Rows.back()[Side] = FormatHex(Source.Sample);
+        Rows.back()[Side == MainValue ? CompareValue : MainValue] = FLocalization::Text(EUiText::ProbeOutOfBounds);
+    }
+
     void AppendTsv(std::string& OutText) const
     {
         for (int32_t column = 0; column < ColumnCount; ++column)

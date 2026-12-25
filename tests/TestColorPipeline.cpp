@@ -618,6 +618,38 @@ namespace
         }
     }
 
+    void TestChannelViews()
+    {
+        constexpr int32_t kColorOnly = 1;
+        constexpr int32_t kThreeComponents = kColorOnly + 3;
+        constexpr int32_t kWithAlpha = kThreeComponents + 1;
+        bool bCountsMatch = true;
+        bool bViewsMatch = true;
+        for (const auto& desc : FImageFormatDesc::GetAll())
+        {
+            const auto format = desc.Format;
+            // Raw 是按单字节灰度显示的原始字节流，不属于需要去马赛克的 Bayer 格式。
+            const bool bSingle = format == EImageFormat::Unknown || format == EImageFormat::Raw ||
+                format == EImageFormat::Grayscale8 || format == EImageFormat::Grayscale16;
+            const bool bAlpha = format == EImageFormat::RGBA8 ||
+                format == EImageFormat::RGBA16 || format == EImageFormat::RGB10A2;
+            const auto count = bSingle ? kColorOnly : bAlpha ? kWithAlpha : kThreeComponents;
+            bCountsMatch &= FDisplaySettings::GetChannelViewCount(format) == count;
+
+            for (int32_t index = -1; index <= kWithAlpha; ++index)
+            {
+                FDisplaySettings settings;
+                settings.ChannelView = static_cast<EChannelView>(index);
+                settings.ConstrainChannelView(format);
+                const auto expected = index >= 0 && index < count
+                    ? static_cast<EChannelView>(index) : EChannelView::Color;
+                bViewsMatch &= settings.ChannelView == expected;
+            }
+        }
+        Check(u8"所有格式仅提供有效通道，灰度隐藏通道选择，含 Alpha 的格式可选 A", bCountsMatch);
+        Check(u8"保留支持的通道，不支持的通道和越界值回到全彩", bViewsMatch);
+    }
+
     void TestToneMap()
     {
         std::printf("\n=== 色调映射算子 ===\n");
@@ -669,6 +701,7 @@ int main()
     TestOutOfGamut();
     TestToneMap();
     TestSdrAfterToneMapping();
+    TestChannelViews();
 
     std::printf("\n");
 

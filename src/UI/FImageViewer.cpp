@@ -11,6 +11,7 @@
 #include "Image/FColorTransform.h"
 #include "Image/FImageData.h"
 #include "Image/FImageFormatDesc.h"
+#include "Image/FImageLimits.h"
 #include "Image/FImageSampler.h"
 #include "FProbeTable.h"
 #include "FToast.h"
@@ -45,12 +46,13 @@ namespace
     constexpr GLsizei kQuadVertexCount = 6;
     constexpr GLsizei kQuadVertexStride = 4 * sizeof(float); // 每个顶点含二维位置和二维纹理坐标。
 
-    /// 每个滚轮 tick 的缩放倍率
-    constexpr float kZoomStep = 1.1f;
-    constexpr float kMinZoom = 0.02f;
-    constexpr float kMaxZoom = 50.0f;
+    // 缓存恢复时没有画布尺寸。允许最长边的图片适应一个逻辑像素，避免把有效小比例抬到 2%。
+    constexpr float kMinimumRestoredScale = 1.0f / FImageLimits::kMaximumDimension;
     constexpr float kPercentScale = 100.0f;
     constexpr float kPercentToRatio = 0.01f;
+    constexpr float kProbeFileNameWidthEm = 12.0f;
+    constexpr float kProbeColorWidth = 40.0f;
+    constexpr float kProbeColorHeight = 20.0f;
 
     /// 缩放输入框拖满整个量程所需的像素数，用来反推 DragFloat 的速度（见 RenderToolbar）
     constexpr float kZoomDragFullRangePixels = 400.0f;
@@ -588,6 +590,7 @@ void FImageViewer::SetDocumentLoading(
 
     if (bLoading)
     {
+        PanningDocument = nullptr;
         FDocumentLoadingState& state = DocumentLoadingStates[Target];
         state.Label = Label.empty() ? FLocalization::Text(EUiText::Loading) : Label;
     }
@@ -610,6 +613,7 @@ void FImageViewer::SetTileLayout(ETileLayout Layout)
     }
 
     TileLayout = Layout;
+    PanningDocument = nullptr;
 
     // 平铺方向变化会改变每个 pane 的中心与可用尺寸，旧偏移在新方向下没有意义。
     if (Document)
@@ -643,6 +647,7 @@ void FImageViewer::Render()
 
     // 折叠或处于未选中的标签页时不接收拖放
     bDropRectValid = bVisible;
+    if (!bVisible) PanningDocument = nullptr;
 
     if (bVisible)
     {
@@ -1104,7 +1109,9 @@ void FImageViewer::SetZoom(float Zoom)
         return;
     }
 
-    const float clampedZoom = std::clamp(Zoom, kMinZoom, kMaxZoom);
+    const auto& current = GetViewState(target);
+    const float clampedZoom = std::clamp(Zoom,
+        FViewerZoom::Minimum(current.FitScale, current.ActualScale), FViewerZoom::kMaximum);
     auto applyZoom = [&](FImageDocument* Target)
     {
         FDocumentViewState& state = GetViewState(Target);
@@ -1136,11 +1143,17 @@ void FImageViewer::SetViewSettings(
         return;
     }
 
+    // 主图关闭后，对比图会接管同一文档对象。不能把旧内容上的拖动续到新内容。
+    if (Target == PanningDocument) PanningDocument = nullptr;
     FDocumentViewState& state = GetViewState(Target);
     state = FDocumentViewState{};
     state.Settings = InSettings;
     state.Settings.ManualScale =
-        std::clamp(state.Settings.ManualScale, kMinZoom, kMaxZoom);
+        std::clamp(state.Settings.ManualScale, kMinimumRestoredScale, FViewerZoom::kMaximum);
+    if (state.Settings.DisplayMode == EDisplayMode::Manual)
+    {
+        state.ActualScale = state.Settings.ManualScale;
+    }
     state.Settings.RotationQuarters =
         ((state.Settings.RotationQuarters % kQuarterTurnsPerCircle)
             + kQuarterTurnsPerCircle)
@@ -1474,6 +1487,8 @@ bool FImageViewer::PrepareExifOverlay(FImageDocument* Doc, const ImVec2& PaneMin
 
 void FImageViewer::RenderImage()
 {
+    // 只有画布持续持有左键时才续接这一手势。空文档、无效布局等提前返回也会取消拖动。
+    FImageDocument* const previousPan = std::exchange(PanningDocument, nullptr);
     // 文档槽位的像素可能已换代或关闭，释放其旧文本布局和元数据引用。
     for (auto state = ExifOverlayStates.begin(); state != ExifOverlayStates.end();)
     {
@@ -1551,6 +1566,13 @@ void FImageViewer::RenderImage()
         panes[1].Max = ImVec2(canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y);
     }
 
+    // 极窄窗口中分隔线可能占满可用区域，此时没有正的自适应比例可供锚点换算。
+    if (panes[0].Width() < 1.0f || panes[0].Height() < 1.0f)
+    {
+        ProbeX = ProbeY = -1;
+        return;
+    }
+
     const FPaneRect overlayRects[2] = {
         MakePaneOverlayLayout(panes[0].Min, panes[0].Max).Bounds,
         MakePaneOverlayLayout(panes[1].Min, panes[1].Max).Bounds,
@@ -1593,13 +1615,9 @@ void FImageViewer::RenderImage()
         bMouseOverOverlay = bMouseOverOverlay || overlayRects[1].Contains(io.MousePos);
     }
 
-    const bool bCanvasHovered = ImGui::IsItemHovered() && !bMouseOverOverlay;
-    int32_t hoveredPane = 0;
-
-    if (bTiled && panes[1].Contains(io.MousePos))
-    {
-        hoveredPane = 1;
-    }
+    const int32_t hoveredPane = bTiled && panes[1].Contains(io.MousePos) ? 1 : 0;
+    const bool bCanvasHovered = ImGui::IsItemHovered() && !bMouseOverOverlay &&
+        panes[hoveredPane].Contains(io.MousePos);
 
     FImageDocument* paneDocuments[2] = { Document, SecondaryDocument };
 
@@ -1611,11 +1629,22 @@ void FImageViewer::RenderImage()
         bCanvasClickReleased &&
         !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
 
-    if (bCanvasHovered &&
-        ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-        !bSingleImageSwitchInteraction)
+    if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+        !ImGui::IsKeyPressed(ImGuiKey_Escape, false))
     {
-        SelectDocument(paneDocuments[hoveredPane]);
+        if (ImGui::IsItemActivated())
+        {
+            if (bCanvasHovered)
+            {
+                PanningDocument = paneDocuments[hoveredPane];
+                if (!bSingleImageSwitchInteraction) SelectDocument(PanningDocument);
+            }
+        }
+        else if (previousPan == Document || (bTiled && previousPan == SecondaryDocument))
+        {
+            // 对比图像素可能先于绑定解除而失效，只续接仍显示在画布中的文档。
+            PanningDocument = previousPan;
+        }
     }
 
     FDocumentViewState* viewStates[2] = {
@@ -1664,147 +1693,85 @@ void FImageViewer::RenderImage()
         }
     }
 
-    // 2) 拖动：左键在画布上按下并保持时，累计偏移到 PanOffset，并将指针切换为手形
-    // IsItemActive() 仅在左键于画布上按下且仍未释放时为 true，松开后自动恢复 false，
-    // 由于松开后这一帧不会再调用 SetMouseCursor, ImGui 会自动恢复默认指针。
-    // 同步开启时两侧累计相同的屏幕位移；关闭时只修改鼠标所在图片。
-    if (ImGui::IsItemActive() && !bMouseOverOverlay)
+    // 2) 按下帧的 MouseDelta 包含按下之前的移动。从下一帧开始，只移动按下侧及其联动对象。
+    if (PanningDocument && !ImGui::IsItemActivated())
     {
-        auto applyPanDelta = [&](int32_t PaneIndex)
+        auto applyPanDelta = [&](FImageDocument* Target)
         {
-            FImageViewSettings& settings = viewStates[PaneIndex]->Settings;
+            FImageViewSettings& settings = GetViewState(Target).Settings;
             settings.PanOffsetX += io.MouseDelta.x;
             settings.PanOffsetY += io.MouseDelta.y;
         };
 
-        applyPanDelta(hoveredPane);
+        applyPanDelta(PanningDocument);
 
         if (bSynchronizePanZoom)
         {
-            applyPanDelta(1 - hoveredPane);
+            applyPanDelta(PanningDocument == Document ? SecondaryDocument : Document);
         }
         else if (singleImagePanZoomPeer)
         {
-            SynchronizePanZoomFrom(
-                paneDocuments[hoveredPane],
-                singleImagePanZoomPeer);
+            SynchronizePanZoomFrom(PanningDocument, singleImagePanZoomPeer);
         }
 
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
-    // 3) Ctrl + 鼠标滚轮：以鼠标位置为中心进行缩放
-    //    数学原理：保持"鼠标下方的图像像素"在屏幕上的位置不变。
-    //    设当前缩放为 s0, 求出此时鼠标位置对应的图像像素 (u, v)；新缩放 s1 = s0 * factor 后,
-    //    令该像素仍落在鼠标位置, 反解出新的 PanOffset 即可。
-    //    同步开启时，另一侧以相同的 pane 内相对位置为锚点缩放到同一比例；
-    //    这样两张图的朝向即使不同，也不会互相覆盖各自的镜像/旋转状态。
+    // 3) 从本帧布局求实际比例，不能沿用上帧的缓存值。切图、旋转、分屏和窗口尺寸改变都能使它失效。
+    const float oneToOneDenominator =
+        std::max(io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+    const float oneToOneScale = oneToOneDenominator > 0.0f ? 1.0f / oneToOneDenominator : 1.0f;
+
+    auto resolveScale = [&](int32_t PaneIndex) -> float
+    {
+        auto& state = *viewStates[PaneIndex];
+        const ImVec2 sourceSize = GetOrientedSourceSize(PaneIndex);
+        const float fitWidth = panes[PaneIndex].Width() / sourceSize.x;
+        const float fitHeight = panes[PaneIndex].Height() / sourceSize.y;
+        state.FitScale = std::min(fitWidth, fitHeight);
+        switch (state.Settings.DisplayMode)
+        {
+        case EDisplayMode::AutoFit:  return state.FitScale;
+        case EDisplayMode::Fill:     return std::max(fitWidth, fitHeight);
+        case EDisplayMode::OneToOne: return oneToOneScale;
+        case EDisplayMode::Manual:
+        default:                     return state.Settings.ManualScale;
+        }
+    };
+
+    float paneScales[2] = { resolveScale(0), bTiled ? resolveScale(1) : 1.0f };
     if (bCanvasHovered && io.KeyCtrl && io.MouseWheel != 0.0f)
     {
         SelectDocument(paneDocuments[hoveredPane]);
+        const float newScale = FViewerZoom::WheelScale(
+            paneScales[hoveredPane], viewStates[hoveredPane]->FitScale, io.MouseWheel);
 
-        const float zoomFactor = std::pow(kZoomStep, io.MouseWheel);
-        const float hoveredScaleOld =
-            std::max(viewStates[hoveredPane]->ActualScale, kMinZoom);
-        const float synchronizedScaleNew =
-            std::clamp(hoveredScaleOld * zoomFactor, kMinZoom, kMaxZoom);
-        const FPaneRect& hoveredPaneRect = panes[hoveredPane];
-        const float anchorRatioX = hoveredPaneRect.Width() > 0.0f
-            ? (io.MousePos.x - hoveredPaneRect.Min.x) / hoveredPaneRect.Width()
-            : kPaneSplitRatio;
-        const float anchorRatioY = hoveredPaneRect.Height() > 0.0f
-            ? (io.MousePos.y - hoveredPaneRect.Min.y) / hoveredPaneRect.Height()
-            : kPaneSplitRatio;
-
-        auto applyZoomAtAnchor = [&](int32_t PaneIndex, float ScaleNew)
+        // 已在下限时保留自适应模式，也不把另一张图强行切到手动比例。
+        if (newScale != paneScales[hoveredPane])
         {
-            FDocumentViewState& viewState = *viewStates[PaneIndex];
-            FImageViewSettings& settings = viewState.Settings;
-            const float scaleOld = std::max(viewState.ActualScale, kMinZoom);
-            const ImVec2 sourceSize = GetOrientedSourceSize(PaneIndex);
-            const FPaneRect& pane = panes[PaneIndex];
-            const float mouseInPaneX = pane.Width() * anchorRatioX;
-            const float mouseInPaneY = pane.Height() * anchorRatioY;
-            const float displayWidthOld = sourceSize.x * scaleOld;
-            const float displayHeightOld = sourceSize.y * scaleOld;
-            const float offsetXOld =
-                (pane.Width() - displayWidthOld) * kPaneSplitRatio + settings.PanOffsetX;
-            const float offsetYOld =
-                (pane.Height() - displayHeightOld) * kPaneSplitRatio + settings.PanOffsetY;
-            const float imageU = (mouseInPaneX - offsetXOld) / scaleOld;
-            const float imageV = (mouseInPaneY - offsetYOld) / scaleOld;
-            const float offsetXNew = mouseInPaneX - imageU * ScaleNew;
-            const float offsetYNew = mouseInPaneY - imageV * ScaleNew;
-
-            settings.PanOffsetX =
-                offsetXNew - (pane.Width() - sourceSize.x * ScaleNew) * kPaneSplitRatio;
-            settings.PanOffsetY =
-                offsetYNew - (pane.Height() - sourceSize.y * ScaleNew) * kPaneSplitRatio;
-            settings.DisplayMode = EDisplayMode::Manual;
-            settings.ManualScale = ScaleNew;
-        };
-
-        applyZoomAtAnchor(hoveredPane, synchronizedScaleNew);
-
-        if (bSynchronizePanZoom)
-        {
-            applyZoomAtAnchor(1 - hoveredPane, synchronizedScaleNew);
-        }
-        else if (singleImagePanZoomPeer)
-        {
-            SynchronizePanZoomFrom(
-                paneDocuments[hoveredPane],
-                singleImagePanZoomPeer);
+            const FPaneRect& hovered = panes[hoveredPane];
+            const float anchorX = (io.MousePos.x - hovered.Min.x) / hovered.Width() - kPaneSplitRatio;
+            const float anchorY = (io.MousePos.y - hovered.Min.y) / hovered.Height() - kPaneSplitRatio;
+            auto zoomPane = [&](int32_t PaneIndex) {
+                // 两侧使用相同的相对锚点，但不同尺寸或朝向可能对应不同的实际旧比例。
+                FViewerZoom::ApplyAtAnchor(viewStates[PaneIndex]->Settings, paneScales[PaneIndex], newScale,
+                    panes[PaneIndex].Width() * anchorX, panes[PaneIndex].Height() * anchorY);
+                paneScales[PaneIndex] = newScale;
+            };
+            zoomPane(hoveredPane);
+            if (bSynchronizePanZoom)
+            {
+                zoomPane(1 - hoveredPane);
+            }
+            else if (singleImagePanZoomPeer)
+            {
+                SynchronizePanZoomFrom(paneDocuments[hoveredPane], singleImagePanZoomPeer);
+            }
         }
     }
 
-    auto GetContainScale = [&](int32_t PaneIndex) -> float
-    {
-        const ImVec2 sourceSize = GetOrientedSourceSize(PaneIndex);
-
-        return std::min(
-            panes[PaneIndex].Width() / sourceSize.x,
-            panes[PaneIndex].Height() / sourceSize.y);
-    };
-
-    auto GetCoverScale = [&](int32_t PaneIndex) -> float
-    {
-        const ImVec2 sourceSize = GetOrientedSourceSize(PaneIndex);
-
-        return std::max(
-            panes[PaneIndex].Width() / sourceSize.x,
-            panes[PaneIndex].Height() / sourceSize.y);
-    };
-
-    const ImVec2 framebufferScale = io.DisplayFramebufferScale;
-    // 取 X/Y 中较大者作为统一缩放分母，确保 X、Y 都不会超过 1:1（各向同性缩放）。
-    const float oneToOneDenominator =
-        std::max(framebufferScale.x, framebufferScale.y);
-    const float oneToOneScale =
-        oneToOneDenominator > 0.0f ? (1.0f / oneToOneDenominator) : 1.0f;
-
-    auto ResolveScale = [&](int32_t PaneIndex) -> float
-    {
-        const FImageViewSettings& settings = viewStates[PaneIndex]->Settings;
-
-        switch (settings.DisplayMode)
-        {
-        case EDisplayMode::AutoFit:  return GetContainScale(PaneIndex);
-        case EDisplayMode::Fill:     return GetCoverScale(PaneIndex);
-        case EDisplayMode::OneToOne: return oneToOneScale;
-        case EDisplayMode::Manual:
-        default:                     return settings.ManualScale;
-        }
-    };
-
-    float paneScales[2] = { ResolveScale(0), 1.0f };
     viewStates[0]->ActualScale = paneScales[0];
-
-    if (bTiled)
-    {
-        paneScales[1] = ResolveScale(1);
-        viewStates[1]->ActualScale = paneScales[1];
-    }
+    if (bTiled) viewStates[1]->ActualScale = paneScales[1];
 
     auto PaneRenderSize = [&](int32_t PaneIndex) -> ImVec2
     {
@@ -1864,16 +1831,11 @@ void FImageViewer::RenderImage()
         if (settings.bFlipH) { a = 1.0f - a; }
         if (settings.bFlipV) { b = 1.0f - b; }
 
-        const int32_t pixelX =
-            static_cast<int32_t>(std::floor(a * static_cast<float>(hoveredData->GetWidth())));
-        const int32_t pixelY =
-            static_cast<int32_t>(std::floor(b * static_cast<float>(hoveredData->GetHeight())));
-
-        if (pixelX >= 0 && pixelY >= 0 &&
-            pixelX < hoveredData->GetWidth() && pixelY < hoveredData->GetHeight())
+        // 先排除留白，再处理镜像把左/上边界从 0 映射到 1 的情况。
+        if (u >= 0.0f && v >= 0.0f && u < 1.0f && v < 1.0f)
         {
-            ProbeX = pixelX;
-            ProbeY = pixelY;
+            ProbeX = std::min(static_cast<int32_t>(a * hoveredData->GetWidth()), hoveredData->GetWidth() - 1);
+            ProbeY = std::min(static_cast<int32_t>(b * hoveredData->GetHeight()), hoveredData->GetHeight() - 1);
         }
     }
 
@@ -2621,18 +2583,15 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
 
     FPixelSample mainSample;
 
-    if (!FImageSampler::SamplePixel(*mainData, ImageX, ImageY,
-                                    mainDisplay, Document->GetParams().BayerPattern, mainSample))
-    {
-        return;
-    }
-
-    // 只在同一坐标两侧都能取样时构造对照表，异构通道分行展示。
+    // 坐标来自悬停侧，不能以主图是否覆盖该坐标作为另一侧的取样条件。
+    const bool bHasMain = FImageSampler::SamplePixel(*mainData, ImageX, ImageY,
+        mainDisplay, Document->GetParams().BayerPattern, mainSample);
+    const bool bTiled = IsSideBySide();
     FProbeTable table;
     FPixelSample compareSample;
     bool bHasCompare = false;
 
-    if (IsSideBySide())
+    if (bTiled)
     {
         const FImageData* compareData = SecondaryDocument->GetImageData();
         const FDisplaySettings& compareDisplay = SecondaryDocument->GetDisplaySettings();
@@ -2640,15 +2599,22 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
         bHasCompare = FImageSampler::SamplePixel(
             *compareData, ImageX, ImageY,
             compareDisplay, SecondaryDocument->GetParams().BayerPattern, compareSample);
-        if (bHasCompare)
+        const FProbeTable::FSource mainSource{ mainSample, FImageFormatDesc::Get(mainData->GetFormat()),
+                                                mainDisplay, Document->GetParams().BayerPattern };
+        const FProbeTable::FSource compareSource{ compareSample, FImageFormatDesc::Get(compareData->GetFormat()),
+                                                   compareDisplay, SecondaryDocument->GetParams().BayerPattern };
+        if (bHasMain && bHasCompare)
         {
-            table.Build(
-                { mainSample, FImageFormatDesc::Get(mainData->GetFormat()),
-                  mainDisplay, Document->GetParams().BayerPattern },
-                { compareSample, FImageFormatDesc::Get(compareData->GetFormat()),
-                  compareDisplay, SecondaryDocument->GetParams().BayerPattern });
+            table.Build(mainSource, compareSource);
+        }
+        else if (bHasMain || bHasCompare)
+        {
+            table.BuildPartial(bHasMain ? mainSource : compareSource,
+                bHasMain ? FProbeTable::MainValue : FProbeTable::CompareValue,
+                GetDocumentFileName(Document), GetDocumentFileName(SecondaryDocument));
         }
     }
+    if (!bHasMain && !bHasCompare) return;
 
     // 右键把探针里的内容整条拷走。
     // 探针只在 ProbeX/ProbeY 有效时才走到这里，而它们有效就意味着鼠标正悬在画布上，
@@ -2656,7 +2622,7 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
     {
         const std::string text = BuildProbeText(
-            ImageX, ImageY, mainSample, bHasCompare ? &table : nullptr);
+            ImageX, ImageY, mainSample, bTiled ? &table : nullptr);
 
         ImGui::SetClipboardText(text.c_str());
         FToast::Show(FLocalization::Text(EUiText::CopiedToClipboard));
@@ -2667,7 +2633,7 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
     ImGui::Text(FLocalization::Text(EUiText::Coordinates), ImageX, ImageY);
     ImGui::Separator();
 
-    if (bHasCompare)
+    if (bTiled)
     {
         if (ImGui::BeginTable("##ProbeTable", FProbeTable::ColumnCount, ImGuiTableFlags_SizingFixedFit))
         {
@@ -2680,6 +2646,7 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
             for (const auto& row : table.Rows)
             {
                 ImGui::TableNextRow();
+                const bool bFileRow = row[FProbeTable::Channel] == FLocalization::Text(EUiText::File);
                 for (int32_t column = 0; column < FProbeTable::ColumnCount; ++column)
                 {
                     ImGui::TableSetColumnIndex(column);
@@ -2692,6 +2659,16 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
                     {
                         const ImVec4 kProbeDifferenceColor(1.0f, 0.55f, 0.3f, 1.0f);
                         ImGui::TextColored(kProbeDifferenceColor, "%s", value.c_str());
+                    }
+                    else if (bFileRow && column != FProbeTable::Channel)
+                    {
+                        // 长文件名只占一行，完整 basename 保留在 TSV 的主图/对比图列内。
+                        const ImVec2 size = ImGui::CalcTextSize(value.c_str());
+                        const float width = std::min(size.x, ImGui::GetFontSize() * kProbeFileNameWidthEm);
+                        ImGui::Dummy(ImVec2(width, size.y));
+                        const ImVec2 end = ImGui::GetItemRectMax();
+                        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(),
+                            end, end.x, end.x, value.data(), value.data() + value.size(), &size);
                     }
                     else
                     {
@@ -2709,17 +2686,17 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
 
         ImGui::Separator();
 
-        ImGui::ColorButton("##MainColor",
-                           ImVec4(mainSample.Rgb[0], mainSample.Rgb[1], mainSample.Rgb[2], 1.0f),
-                           ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
-                           FUiScale::Apply(40.0f, 20.0f));
-        ImGui::SameLine();
-        ImGui::ColorButton("##CompareColor",
-                           ImVec4(compareSample.Rgb[0], compareSample.Rgb[1], compareSample.Rgb[2], 1.0f),
-                           ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
-                           FUiScale::Apply(40.0f, 20.0f));
-        ImGui::SameLine();
-        ImGui::TextDisabled(FLocalization::Text(EUiText::MainAndComparison));
+        const auto drawColor = [](const char* Id, const FPixelSample& Sample) {
+            ImGui::ColorButton(Id, ImVec4(Sample.Rgb[0], Sample.Rgb[1], Sample.Rgb[2], 1.0f),
+                ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
+                FUiScale::Apply(kProbeColorWidth, kProbeColorHeight));
+            ImGui::SameLine();
+        };
+        if (bHasMain) drawColor("##MainColor", mainSample);
+        if (bHasCompare) drawColor("##CompareColor", compareSample);
+        const EUiText identity = bHasMain && bHasCompare ? EUiText::MainAndComparison
+            : (bHasMain ? EUiText::MainImage : EUiText::CompareImage);
+        ImGui::TextDisabled("%s", FLocalization::Text(identity));
     }
     else
     {
@@ -2784,16 +2761,20 @@ void FImageViewer::RenderToolbar()
 
     // 缩放：与属性面板里的"曝光"用同一种控件（DragFloat），可拖动也可双击直接输入。
     //
-    // 多加一个对数刻度是因为量程横跨 2%~5000%：线性拖动时每像素的增量是固定的，
+    // 多加一个对数刻度是因为量程最高达 5000%，超大图的自适应比例还可能低于 2%。
     // 在 100% 附近要么慢得没法用、要么在高端一格跳过好几十个百分点。
     //
     // 对数模式下 ImGui 把 v_speed 先除以量程再作用在 [0,1] 的参数空间上，
-    // 所以速度直接由"拖满全程要多少像素"反推 —— 这样改 kMinZoom/kMaxZoom 时
+    // 所以速度直接由"拖满全程要多少像素"反推 —— 这样改缩放量程时
     // 手感自动跟着走，不会留下一个按老量程调出来的魔数。
     ImGui::SameLine(0.0f, groupGap);
 
-    const float zoomMinPercent = kMinZoom * kPercentScale;
-    const float zoomMaxPercent = kMaxZoom * kPercentScale;
+    const auto* state = FindViewState(GetInteractionTarget());
+    const float minimumZoom = state
+        ? FViewerZoom::Minimum(state->FitScale, state->ActualScale)
+        : FViewerZoom::kDefaultMinimum;
+    const float zoomMinPercent = minimumZoom * kPercentScale;
+    const float zoomMaxPercent = FViewerZoom::kMaximum * kPercentScale;
 
     float zoomPercent = GetZoom() * kPercentScale;
 
@@ -2803,7 +2784,8 @@ void FImageViewer::RenderToolbar()
                          (zoomMaxPercent - zoomMinPercent)
                             / FUiScale::Apply(kZoomDragFullRangePixels),
                          zoomMinPercent, zoomMaxPercent,
-                         "%.1f%%", ImGuiSliderFlags_Logarithmic))
+                         zoomPercent < 1.0f ? "%.3f%%" : "%.1f%%",
+                         ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_NoRoundToFormat))
     {
         SetZoom(zoomPercent * kPercentToRatio);
     }

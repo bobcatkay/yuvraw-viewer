@@ -39,6 +39,7 @@ namespace
     constexpr int32_t kTestWindowWidth = 1460;
     constexpr int32_t kTestWindowHeight = 920;
     constexpr const char* kVerifyPopulatedMode = "--verify-populated";
+    constexpr const char* kVerifyDialogRetryMode = "--verify-dialog-retry";
     constexpr const char* kVerifyEmptyMode = "--verify-empty";
     constexpr const char* kVerifyClearedMode = "--verify-cleared";
     constexpr const char* kVerifyCappedPresetsMode = "--verify-capped-presets";
@@ -396,6 +397,19 @@ namespace
 
 int main(int ArgCount, char** Arguments)
 {
+    if (ArgCount > 1 && std::string(Arguments[1]) == kVerifyDialogRetryMode)
+    {
+        FUserSettings::FDialogSettings expected;
+        expected.Language = FLocalization::ELanguage::SimplifiedChinese;
+        expected.TextureLoadOptions.SparseDimensionThreshold = FTextureLoadOptions::kMinimumSparseDimensionThreshold;
+        expected.ImageConfigCacheCapacity = FUserSettings::kMaximumImageConfigCacheCapacity;
+        expected.ThemePalette = kTestThemePalette;
+        expected.ThemePalette.Get(FUserSettings::EThemeColorRole::Accent) = FUserSettings::kDefaultThemeAccentColor;
+        Check(FUserSettings::GetDialogSettings() == expected &&
+              FUserSettings::GetImageFormatPresets() == BuildExpectedPresets(),
+              "retried dialog settings survive restart together with existing presets");
+        return GFailures == 0 ? 0 : 1;
+    }
     constexpr const char* kVerifyChineseMode = "--verify-chinese-language";
     static_assert(FLocalization::kDefaultLanguage == FLocalization::ELanguage::English,
         "fresh settings must default to English");
@@ -629,6 +643,13 @@ int main(int ArgCount, char** Arguments)
 
     const std::string settingsBeforeFailedReplace =
         ReadFileText(settingsPath);
+    const auto previousSettings = FUserSettings::GetDialogSettings();
+    auto retryDraft = previousSettings;
+    retryDraft.Language = FLocalization::ELanguage::SimplifiedChinese;
+    retryDraft.TextureLoadOptions.bEnableSparseTextures = true;
+    retryDraft.TextureLoadOptions.SparseDimensionThreshold = 0;
+    retryDraft.ImageConfigCacheCapacity = FUserSettings::kMaximumImageConfigCacheCapacity + 1;
+    retryDraft.ThemePalette.Get(FUserSettings::EThemeColorRole::Accent) = FUserSettings::kDefaultThemeAccentColor;
     const HANDLE lockedSettings = CreateFileW(
         settingsPath.c_str(),
         GENERIC_READ,
@@ -655,6 +676,18 @@ int main(int ArgCount, char** Arguments)
         Check(!FUserSettings::SetLanguage(FLocalization::ELanguage::SimplifiedChinese) &&
             FUserSettings::GetLanguage() == FLocalization::ELanguage::English,
             "failed language save rolls back the in-memory preference");
+        Check(!FUserSettings::SetImageConfigCacheCapacity(0) &&
+              FUserSettings::GetImageConfigCacheCapacity() == kTestImageConfigCacheCapacity,
+              "failed cache capacity save preserves the previous limit");
+        Check(!FUserSettings::SetThemePalette(FUserSettings::kDefaultThemePalette) &&
+              FUserSettings::GetThemePalette() == kTestThemePalette,
+              "failed palette save preserves all theme colors");
+        Check(!FUserSettings::SetThemeAccentColor(FUserSettings::kDefaultThemeAccentColor) &&
+              FUserSettings::GetThemePalette() == kTestThemePalette,
+              "failed accent save propagates the error");
+        Check(!FUserSettings::SaveDialogSettings(retryDraft) &&
+              FUserSettings::GetDialogSettings() == previousSettings,
+              "locked settings file rejects the whole dialog without partial updates");
         bSavedWhileLocked =
             FUserSettings::SaveImageFormatPreset(changedPreset);
         CloseHandle(lockedSettings);
@@ -669,6 +702,11 @@ int main(int ArgCount, char** Arguments)
     Check(
         FUserSettings::GetImageFormatPresets() == BuildExpectedPresets(),
         "failed atomic replacement rolls back the in-memory preset update");
+    Check(RunChild(executable, kVerifyPopulatedMode) == 0,
+          "restart after failed save retains all previous preferences");
+    Check(FUserSettings::SaveDialogSettings(retryDraft) && RunChild(executable, kVerifyDialogRetryMode) == 0,
+          "same dialog draft can be saved after releasing the file lock");
+    Check(FUserSettings::SaveDialogSettings(previousSettings), "restore preferences after the retry test");
 
     std::error_code removeSettingsError;
     const bool bRemovedSettings = std::filesystem::remove(

@@ -163,7 +163,7 @@ public:
         std::function<void(ESampleAlignment)> Callback);
 
     /**
-     * 应用整套预设或重试失败文件时，使用当前面板参数提交一次加载请求。
+     * 应用预设、分辨率候选或重试失败文件时，使用当前面板参数提交一次加载请求。
      */
     void SetOnSubmitLoadParams(std::function<void()> Callback);
 
@@ -214,6 +214,8 @@ public:
     void SetBitsPerPixel(int32_t BitsPerPixel);
 
 private:
+    friend struct FDocumentWorkflowTest;
+
     void RenderTargetSelector();
     void RenderImageInfo();
 
@@ -223,6 +225,7 @@ private:
     void RenderFileInfo();
     void RenderFormatSelector();
     void RenderFormatPresetPopup();
+    void ApplyLoadParams(const FImageLoadParams& Params, const std::string& PresetName = {});
     void RenderResolutionEditor();
 
     /**
@@ -241,9 +244,8 @@ private:
      */
     void RefreshCandidates();
 
-    /**
-     * 应用一条候选：写入宽高并把 stride 复位成紧凑值，然后触发一次重新加载
-     */
+    /** 选中标记和应用操作共用紧凑行跨度，避免宽高相同但 padding 不同的候选被视为已选。 */
+    FImageLoadParams GetCandidateParams(int32_t Width, int32_t Height) const;
     void ApplyCandidate(int32_t Width, int32_t Height);
 
     /**

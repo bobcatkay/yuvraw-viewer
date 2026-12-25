@@ -520,6 +520,8 @@ bool FImageConfigCache::SaveToFile(const std::filesystem::path& Path) const
         && cacheFileBytes >= 0
         && static_cast<uintmax_t>(cacheFileBytes) <= kMaximumCacheFileBytes;
     file.close();
+    // 关闭时仍可能报告延迟写入错误，不能用不完整的临时文件替换旧缓存。
+    bSuccess = bSuccess && !file.fail();
 
     if (bSuccess)
     {

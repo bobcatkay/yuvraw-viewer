@@ -3,13 +3,19 @@
 #include "Core/FLocalization.h"
 #include "Core/FLogger.h"
 #include "Image/FImageLoader.h"
+#include "UI/FUiTheme.h"
+#include "gl/FShader.h"
+#include "gl/FShaderManager.h"
 #include "gl/FTexture.h"
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <share.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <crtdbg.h>
 #include <cstring>
@@ -141,6 +147,121 @@ struct FDocumentWorkflowTest
             std::this_thread::sleep_for(kPoll);
         }
         App.UpdateViewTarget();
+    }
+
+    // 各组用例复用同一隐藏 GL 上下文与文档回调；按功能拆开，避免把测试接口暴露给应用。
+#include "PropertyWorkflow.inl"
+#include "ViewerWorkflow.inl"
+#include "SettingsWorkflow.inl"
+
+    static void RunFileChecks(FMainDockSpace& app, const fs::path& root)
+    {
+        constexpr int kWidth = 640;
+        constexpr int kHeight = 480;
+        constexpr int kStaleWidth = 1920;
+        constexpr int kStaleHeight = 1080;
+        const auto output = root / "output";
+        fs::create_directories(output);
+        FImageData rgb;
+        rgb.SetFormat(EImageFormat::RGB8);
+        rgb.SetSize(kWidth, kHeight);
+        rgb.AllocatePixelData(kWidth * kHeight * kRgbChannels);
+        std::fill_n(rgb.GetPixelData(), rgb.GetPixelDataSize(), 0);
+        const auto photo = root / "photo_1920x1080_NV21.png";
+        const auto renamed = root / "photo_800x600.png";
+        std::string error;
+        Check(FImageExporter::Export(rgb, kDefaultBayerPattern, {}, photo.u8string(), error),
+              "Generated PNG with misleading size and format in filename");
+        fs::copy_file(photo, renamed);
+
+        // 缓存也可能来自已被替换的旧文件；宽度模式下不能把旧值当作手动指定的尺寸。
+        FImageConfiguration stale;
+        stale.LoadParams.SetDetectedFormat(EImageFormat::NV21);
+        stale.LoadParams.Width = kStaleWidth;
+        stale.LoadParams.Height = kStaleHeight;
+        app.ImageConfigCache.Put(app.BuildImageConfigCacheKey(renamed.u8string()), stale);
+        auto& panel = *app.ExportPanel;
+        for (const auto& input : {photo, renamed})
+        {
+            panel.Settings.ResizeMode = EExportResizeMode::Width;
+            panel.Settings.Rotation = EExportRotation::None;
+            app.RequestExportFiles({input.u8string()});
+            Check(panel.SourceFormat == EImageFormat::Unknown && !panel.SourceWidth && !panel.SourceHeight &&
+                  !panel.Settings.TargetWidth && panel.bPreviewLoading, "File export waits for decoded dimensions");
+            Check(panel.OnPreview(panel.Settings, panel.Request), "File preview queued");
+            Wait(app);
+            Check(panel.SourceWidth == kWidth && panel.SourceHeight == kHeight &&
+                  panel.Settings.TargetWidth == kWidth && panel.SourceFormat == EImageFormat::RGBA8 &&
+                  !FImageExporter::NeedsColorMatrix(panel.SourceFormat, panel.Settings.Format),
+                  "PNG header determines original size, width and RGB controls");
+            panel.Settings.OutputDirectory = output.u8string();
+            panel.OnExport(panel.Settings, panel.Request);
+            Wait(app);
+            Check(!panel.Result.bHasError && panel.Result.OutputPaths.size() == 1 &&
+                  SamePixels(input.u8string(), panel.Result.OutputPaths.front()),
+                  "Width export preserves PNG dimensions and pixels across renames");
+        }
+        panel.bRequestOpen = false;
+        panel.Settings.ResizeMode = EExportResizeMode::Original;
+
+        const auto left = root / "A" / "shared" / "frame.png";
+        const auto right = root / "B" / "shared" / "frame.png";
+        for (const auto& path : {left, right})
+        {
+            fs::create_directories(path.parent_path());
+            fs::copy_file(photo, path);
+        }
+        app.RecentFiles = {left.u8string(), right.u8string(), renamed.u8string()};
+        auto labels = app.BuildRecentFileLabels(app.RecentFiles);
+        Check(labels[0] == u8"frame.png  ·  A\\shared" && labels[1] == u8"frame.png  ·  B\\shared" &&
+              labels.back() == renamed.filename().u8string(), "Recent menu uses only distinguishing directories");
+        // 菜单激活后最近记录会重新排序。两次从首项向下移动并确认，应分别打开不同的同名项。
+        auto& io = ImGui::GetIO();
+        const auto flags = io.ConfigFlags;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        auto renderMenu = [&](bool open, std::string* menuText = nullptr) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(kPanelWidth, kPanelHeight));
+            ImGui::Begin("##RecentFileTest");
+            if (open) ImGui::OpenPopup(FLocalization::Text(EUiText::RecentFiles));
+            if (menuText) ImGui::LogToBuffer();
+            app.RenderRecentFilesMenu();
+            if (menuText)
+            {
+                *menuText = ImGui::GetCurrentContext()->LogBuffer.c_str();
+                ImGui::LogFinish();
+            }
+            ImGui::End();
+            ImGui::Render();
+        };
+        auto pressKey = [&](ImGuiKey key) {
+            io.AddKeyEvent(key, true);
+            renderMenu(false);
+            io.AddKeyEvent(key, false);
+            renderMenu(false);
+        };
+        for (const auto& path : {right, left})
+        {
+            renderMenu(true);
+            renderMenu(false);
+            renderMenu(false);
+            const auto& stack = ImGui::GetCurrentContext()->OpenPopupStack;
+            if (stack.empty() || !stack.back().Window) throw std::runtime_error("Recent menu did not open");
+            // 从当前焦点读取首行位置，避免测试依赖特定字体、缩放比例或菜单 ID 算法。
+            auto* popup = stack.back().Window;
+            const auto mouse = ImGui::WindowRectRelToAbs(popup, popup->NavRectRel[ImGuiNavLayer_Main]).GetCenter();
+            io.AddMousePosEvent(mouse.x, mouse.y);
+            std::string menuText;
+            renderMenu(false, &menuText);
+            Check(ImGui::GetHoveredID() != 0 && menuText.find(app.RecentFiles.front()) != std::string::npos &&
+                  menuText.find(path.u8string()) == std::string::npos, "Recent menu hover shows only the matching full path");
+            pressKey(ImGuiKey_DownArrow);
+            pressKey(ImGuiKey_Enter);
+            Wait(app);
+            Check(app.Document->IsValid() && app.Document->GetFilePath() == path.u8string() &&
+                  app.RecentFiles.front() == path.u8string(), "Recent menu keyboard navigation activates the correct same-name file");
+        }
+        io.ConfigFlags = flags;
     }
 
     static void Run(GLFWwindow* Window, const fs::path& Root)
@@ -417,6 +538,23 @@ struct FDocumentWorkflowTest
         Wait(app);
         Check(main.IsValid() && main.GetFilePath() == named.u8string() &&
               main.GetImageData()->GetFormat() == EImageFormat::RGB8, "Retry uses the detected layout");
+
+        auto clearImages = [&]() {
+            app.ClearCompareDocument();
+            app.ClearMainDocument();
+            app.SyncPanelFromDocument();
+            Wait(app);
+        };
+        clearImages();
+        RunFileChecks(app, Root / "files");
+        clearImages();
+        fs::create_directory(Root / "property");
+        RunPropertyChecks(app, Root / "property");
+        clearImages();
+        fs::create_directory(Root / "viewer");
+        RunViewerChecks(app, Root / "viewer");
+        clearImages();
+        RunSettingsChecks(app, Root);
     }
 };
 
@@ -458,6 +596,7 @@ int main()
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         code = 1;
     }
+    FShaderManager::Get().Shutdown();
     FImageLoaderFactory::Shutdown();
     ImGui::DestroyContext();
     glfwDestroyWindow(window);

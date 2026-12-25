@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Image/FImageMetadata.h"
+#include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include <functional>
@@ -45,6 +47,37 @@ struct FImageViewSettings
     bool bFlipH = false;
     bool bFlipV = false;
 };
+
+namespace FViewerZoom
+{
+    inline constexpr float kDefaultMinimum = 0.02f;
+    inline constexpr float kMaximum = 50.0f;
+    inline constexpr float kWheelStep = 1.1f;
+
+    // 小画布的大图、联动同步或恢复缓存都可能低于常规下限，向下滚动不能反而放大。
+    inline float Minimum(float FitScale, float CurrentScale)
+    {
+        return (std::min)({ kDefaultMinimum, FitScale, CurrentScale });
+    }
+
+    inline float WheelScale(float CurrentScale, float FitScale, float Wheel)
+    {
+        if (CurrentScale >= kMaximum && Wheel >= 0.0f) return CurrentScale;
+        return std::clamp(CurrentScale * std::pow(kWheelStep, Wheel),
+                          Minimum(FitScale, CurrentScale), kMaximum);
+    }
+
+    // 锚点以 pane 中心为原点。保持 (锚点 - 平移) / 比例 不变，无需先减去整幅图的半宽/半高。
+    inline void ApplyAtAnchor(FImageViewSettings& Settings, float OldScale, float NewScale,
+                              float AnchorX, float AnchorY)
+    {
+        const float ratio = NewScale / OldScale;
+        Settings.PanOffsetX = AnchorX + (Settings.PanOffsetX - AnchorX) * ratio;
+        Settings.PanOffsetY = AnchorY + (Settings.PanOffsetY - AnchorY) * ratio;
+        Settings.DisplayMode = EDisplayMode::Manual;
+        Settings.ManualScale = NewScale;
+    }
+}
 
 /**
  * 只把缩放/平移相关字段从一份视图配置同步到另一份。
@@ -96,7 +129,11 @@ public:
     /**
      * 绑定要显示的文档（非拥有）
      */
-    void SetDocument(FImageDocument* InDocument) { Document = InDocument; }
+    void SetDocument(FImageDocument* InDocument)
+    {
+        if (Document != InDocument) PanningDocument = nullptr;
+        Document = InDocument;
+    }
 
     /**
      * 绑定平铺对比时显示的第二份文档（非拥有）。传 nullptr 关闭平铺模式。
@@ -104,7 +141,11 @@ public:
      * 平铺模式下两图各自保存完整视图状态；默认开启的同步开关只联动缩放与平移，
      * 镜像和旋转仍作用于当前选中图。
      */
-    void SetSecondaryDocument(FImageDocument* InDocument) { SecondaryDocument = InDocument; }
+    void SetSecondaryDocument(FImageDocument* InDocument)
+    {
+        if (SecondaryDocument != InDocument) PanningDocument = nullptr;
+        SecondaryDocument = InDocument;
+    }
 
     /**
      * 配置单图切换模式下当前隐藏的另一份文档。
@@ -227,6 +268,8 @@ public:
     bool ContainsScreenPoint(float X, float Y) const;
 
 private:
+    friend struct FDocumentWorkflowTest;
+
     struct FExifOverlayState
     {
         std::shared_ptr<const FImageMetadata> Metadata;
@@ -255,6 +298,7 @@ private:
     {
         FImageViewSettings Settings;
         float ActualScale = 1.0f;
+        float FitScale = 1.0f;
     };
 
     struct FPendingPaneOverlayVisual
@@ -356,7 +400,7 @@ private:
         const FImageViewSettings& ViewSettings);
 
     /**
-     * 像素探针。平铺模式下同时给出两图在同一坐标的取值与差值。
+     * 像素探针。平铺时按源坐标独立取样，非重叠区保留有效侧的读数与文件名。
      */
     void RenderPixelProbe(int32_t ImageX, int32_t ImageY);
 
@@ -392,6 +436,9 @@ private:
 
     /// 非拥有：属性面板当前编辑的文档，决定平铺身份标签的选中背景
     FImageDocument* SelectedDocument;
+
+    /// 一次拖动锁定按下时的文档。画布共用一个 ImGui ID，当前悬停侧不能作为持续拖动的依据。
+    FImageDocument* PanningDocument = nullptr;
 
     std::function<void(FImageDocument*)> OnDocumentSelected;
     std::function<void(FImageDocument*)> OnDocumentCloseRequested;

@@ -6,7 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
-#include <cstdlib>
+#include <cmath>
 #include <string_view>
 #include <vector>
 
@@ -86,6 +86,41 @@ namespace
         return true;
     }
 
+    bool TryParseBoundedFloat(
+        const char* Option,
+        const char* Value,
+        float Minimum,
+        float Maximum,
+        float& OutValue)
+    {
+        if (!Value || !*Value)
+        {
+            LOGE("Parse", "Missing value for %s", Option);
+            return false;
+        }
+
+        // from_chars 不接受开头的正号，但面板按带符号的档数显示曝光。
+        std::string_view text(Value);
+        if (text.size() > 1 && text.front() == '+' && text[1] != '-')
+        {
+            text.remove_prefix(1);
+        }
+
+        // 先用更高精度校验边界，避免略微超限的输入被舍入成合法的 float。
+        double parsed = 0.0;
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (result.ec != std::errc() || result.ptr != text.data() + text.size() ||
+            !std::isfinite(parsed) || parsed < Minimum || parsed > Maximum ||
+            (parsed != 0.0 && static_cast<float>(parsed) == 0.0f))
+        {
+            LOGE("Parse", "%s must be a finite number in [%g, %g]", Option, Minimum, Maximum);
+            return false;
+        }
+
+        OutValue = static_cast<float>(parsed);
+        return true;
+    }
+
     /**
      * 按空白切分命令行，支持双引号包住带空格的路径
      */
@@ -100,6 +135,7 @@ namespace
 
         std::string current;
         bool bInQuotes = false;
+        bool bHasToken = false;
 
         for (const char* p = CommandLine; *p; ++p)
         {
@@ -108,25 +144,29 @@ namespace
             if (c == '"')
             {
                 bInQuotes = !bInQuotes;
+                // 保留显式空参数，避免把后续路径或选项当作它的值。
+                bHasToken = true;
 
                 continue;
             }
 
             if (!bInQuotes && (c == ' ' || c == '\t'))
             {
-                if (!current.empty())
+                if (bHasToken)
                 {
                     tokens.push_back(current);
                     current.clear();
+                    bHasToken = false;
                 }
 
                 continue;
             }
 
             current.push_back(c);
+            bHasToken = true;
         }
 
-        if (!current.empty())
+        if (bHasToken)
         {
             tokens.push_back(current);
         }
@@ -322,19 +362,20 @@ FCommandLineOptions FCommandLineOptions::Parse(const char* CommandLine)
                 }
             }
         }
-        else if (token == "--refwhite")
+        else if (token == "--refwhite" || token == "--exposure")
         {
-            if (const char* value = NextValue())
+            // 缺值时保留下一个选项，同时允许负曝光。
+            const std::string_view next = i + 1 < tokens.size() ? tokens[i + 1] : std::string_view{};
+            const bool bNextIsOption = next.substr(0, 2) == "--" ||
+                next == "-f" || next == "-w" || next == "-h" || next == "-b" || next == "-s" || next == "-c";
+            const char* value = bNextIsOption ? nullptr : NextValue();
+            const bool bReference = token == "--refwhite";
+            if (TryParseBoundedFloat(
+                    token.c_str(), value,
+                    bReference ? FDisplaySettings::kMinimumReferenceWhiteNits : FDisplaySettings::kMinimumExposureStops,
+                    bReference ? FDisplaySettings::kMaximumReferenceWhiteNits : FDisplaySettings::kMaximumExposureStops,
+                    bReference ? options.Display.ReferenceWhiteNits : options.Display.ExposureStops))
             {
-                options.Display.ReferenceWhiteNits = static_cast<float>(std::atof(value));
-                options.bHasDisplay = true;
-            }
-        }
-        else if (token == "--exposure")
-        {
-            if (const char* value = NextValue())
-            {
-                options.Display.ExposureStops = static_cast<float>(std::atof(value));
                 options.bHasDisplay = true;
             }
         }

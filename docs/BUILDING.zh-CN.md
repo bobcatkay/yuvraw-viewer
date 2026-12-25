@@ -74,8 +74,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 `
 | `--primaries` | bt709、bt2020、p3、bt601-525、bt601-625 |
 | `--transfer` | sdr、bt1886、pq、hlg、linear |
 | `--tonemap` | SDR 输出可选 clip、reinhard、aces。输入为 `--transfer sdr` 时，预览和导出固定使用 clip。 |
-| `--refwhite` | 参考白亮度，单位 nit |
-| `--exposure` | 曝光档数 |
+| `--refwhite` | 参考白亮度，10 至 1000 nit，含上下限 |
+| `--exposure` | 曝光档数，−10 至 +10 档，含上下限 |
 | `--out-of-range` | 开启超范围高亮 |
 | `--no-hdr` | 强制 SDR 输出 |
 

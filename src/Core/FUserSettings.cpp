@@ -241,14 +241,10 @@ namespace
 
     struct FSettingsStore
     {
-        FTextureLoadOptions TextureLoadOptions;
-        FLocalization::ELanguage Language = FLocalization::kDefaultLanguage;
+        FUserSettings::FDialogSettings Dialog;
         std::string LastDirectory;
         std::vector<std::string> RecentFiles;
         std::vector<FUserSettings::FImageFormatPreset> ImageFormatPresets;
-        size_t ImageConfigCacheCapacity = FUserSettings::kDefaultImageConfigCacheCapacity;
-        FUserSettings::FThemePalette ThemePalette =
-            FUserSettings::kDefaultThemePalette;
         bool bHistogramOverlayEnabled = FUserSettings::kDefaultHistogramOverlayEnabled;
         bool bHistogramLogScaleEnabled = FUserSettings::kDefaultHistogramLogScaleEnabled;
         FUserSettings::ECompareMode CompareMode = FUserSettings::kDefaultCompareMode;
@@ -941,15 +937,15 @@ namespace
             }
             else if (key == kSparseTexturesEnabledKey)
             {
-                TryParseBoolean(value, store.TextureLoadOptions.bEnableSparseTextures);
+                TryParseBoolean(value, store.Dialog.TextureLoadOptions.bEnableSparseTextures);
             }
             else if (key == kSparseTextureDimensionThresholdKey)
             {
                 int32_t threshold = 0;
                 if (TryParseInt32(value, threshold) && threshold > 0)
                 {
-                    store.TextureLoadOptions.SparseDimensionThreshold = threshold;
-                    store.TextureLoadOptions.Normalize();
+                    store.Dialog.TextureLoadOptions.SparseDimensionThreshold = threshold;
+                    store.Dialog.TextureLoadOptions.Normalize();
                 }
             }
             else if (key == kImageConfigCacheCapacityKey)
@@ -958,13 +954,13 @@ namespace
 
                 if (TryParseCacheCapacity(value, capacity))
                 {
-                    store.ImageConfigCacheCapacity = capacity;
+                    store.Dialog.ImageConfigCacheCapacity = capacity;
                 }
             }
             else if (TryApplyThemeColorSetting(
                     key,
                     value,
-                    store.ThemePalette))
+                    store.Dialog.ThemePalette))
             {
                 // 主题 key 已由稳定描述表处理。
             }
@@ -990,11 +986,11 @@ namespace
             {
                 if (value == FLocalization::kEnglishLanguageCode)
                 {
-                    store.Language = FLocalization::ELanguage::English;
+                    store.Dialog.Language = FLocalization::ELanguage::English;
                 }
                 else if (value == FLocalization::kChineseLanguageCode)
                 {
-                    store.Language = FLocalization::ELanguage::SimplifiedChinese;
+                    store.Dialog.Language = FLocalization::ELanguage::SimplifiedChinese;
                 }
                 else
                 {
@@ -1066,7 +1062,8 @@ namespace
         }
     }
 
-    bool Save()
+    // 设置弹窗可提交待保存的快照，其余入口始终沿用已生效的偏好。
+    bool Save(const FUserSettings::FDialogSettings& Dialog = Store().Dialog)
     {
         const std::filesystem::path path = GetSettingsPath();
 
@@ -1090,15 +1087,15 @@ namespace
         }
 
         file << kLastDirectoryKey << "=" << Store().LastDirectory << "\n";
-        file << kLanguageKey << "=" << FLocalization::LanguageCode(Store().Language) << "\n";
-        file << kSparseTexturesEnabledKey << "=" << (Store().TextureLoadOptions.bEnableSparseTextures ? 1 : 0) << "\n";
-        file << kSparseTextureDimensionThresholdKey << "=" << Store().TextureLoadOptions.SparseDimensionThreshold << "\n";
+        file << kLanguageKey << "=" << FLocalization::LanguageCode(Dialog.Language) << "\n";
+        file << kSparseTexturesEnabledKey << "=" << (Dialog.TextureLoadOptions.bEnableSparseTextures ? 1 : 0) << "\n";
+        file << kSparseTextureDimensionThresholdKey << "=" << Dialog.TextureLoadOptions.SparseDimensionThreshold << "\n";
         file << kImageConfigCacheCapacityKey << "="
-             << Store().ImageConfigCacheCapacity << "\n";
+             << Dialog.ImageConfigCacheCapacity << "\n";
         for (const FThemeColorSetting& setting : kThemeColorSettings)
         {
             file << setting.Key << "="
-                 << FormatThemeColor(Store().ThemePalette.Get(setting.Role))
+                 << FormatThemeColor(Dialog.ThemePalette.Get(setting.Role))
                  << "\n";
         }
         file << kHistogramOverlayEnabledKey << "="
@@ -1182,63 +1179,66 @@ namespace
 
 namespace FUserSettings
 {
-    FTextureLoadOptions GetTextureLoadOptions()
+    FDialogSettings GetDialogSettings()
     {
         EnsureLoaded();
-        return Store().TextureLoadOptions;
+        return Store().Dialog;
+    }
+
+    bool SaveDialogSettings(FDialogSettings Settings)
+    {
+        EnsureLoaded();
+        if (Settings.Language != FLocalization::ELanguage::SimplifiedChinese &&
+            Settings.Language != FLocalization::ELanguage::English)
+        {
+            FLogger::Write("WARN", "FUserSettings.cpp", kLanguageLogTag, "Invalid language selection rejected");
+            return false;
+        }
+        Settings.TextureLoadOptions.Normalize();
+        Settings.ImageConfigCacheCapacity = std::min(Settings.ImageConfigCacheCapacity, kMaximumImageConfigCacheCapacity);
+        if (Store().Dialog == Settings)
+        {
+            return true;
+        }
+
+        // 先原子替换文件，失败的草稿不会被最近文件等其他设置的后续写入意外保存。
+        if (!Save(Settings))
+        {
+            FLogger::Write("ERROR", "FUserSettings.cpp", "Settings",
+                "Could not replace settings.ini, previous preferences retained");
+            return false;
+        }
+        Store().Dialog = Settings;
+        FLogger::Write("INFO", "FUserSettings.cpp", "Settings",
+            "Preferences saved: language=%s sparseEnabled=%d threshold=%d cacheCapacity=%llu",
+            FLocalization::LanguageCode(Settings.Language), Settings.TextureLoadOptions.bEnableSparseTextures,
+            Settings.TextureLoadOptions.SparseDimensionThreshold,
+            static_cast<unsigned long long>(Settings.ImageConfigCacheCapacity));
+        return true;
+    }
+
+    FTextureLoadOptions GetTextureLoadOptions()
+    {
+        return GetDialogSettings().TextureLoadOptions;
     }
 
     bool SetTextureLoadOptions(FTextureLoadOptions Options)
     {
-        EnsureLoaded();
-        Options.Normalize();
-        const auto previous = Store().TextureLoadOptions;
-        if (previous.bEnableSparseTextures == Options.bEnableSparseTextures &&
-            previous.SparseDimensionThreshold == Options.SparseDimensionThreshold) return true;
-        Store().TextureLoadOptions = Options;
-        if (!Save())
-        {
-            Store().TextureLoadOptions = previous;
-            FLogger::Write("ERROR", "FUserSettings.cpp", "TextureLoad", "Could not persist texture policy; previous settings retained");
-            return false;
-        }
-        FLogger::Write("INFO", "FUserSettings.cpp", "TextureLoad", "Policy saved: sparseEnabled=%d threshold=%d px",
-            Options.bEnableSparseTextures, Options.SparseDimensionThreshold);
-        return true;
+        auto settings = GetDialogSettings();
+        settings.TextureLoadOptions = Options;
+        return SaveDialogSettings(settings);
     }
 
     FLocalization::ELanguage GetLanguage()
     {
-        EnsureLoaded();
-        return Store().Language;
+        return GetDialogSettings().Language;
     }
 
     bool SetLanguage(FLocalization::ELanguage Language)
     {
-        EnsureLoaded();
-        if (Language != FLocalization::ELanguage::SimplifiedChinese &&
-            Language != FLocalization::ELanguage::English)
-        {
-            FLogger::Write("WARN", "FUserSettings.cpp", kLanguageLogTag,
-                "Invalid language selection rejected");
-            return false;
-        }
-        const auto previous = Store().Language;
-        if (previous == Language)
-        {
-            return true;
-        }
-        Store().Language = Language;
-        if (!Save())
-        {
-            Store().Language = previous;
-            FLogger::Write("ERROR", "FUserSettings.cpp", kLanguageLogTag,
-                "Could not persist language; previous selection retained");
-            return false;
-        }
-        FLogger::Write("INFO", "FUserSettings.cpp", kLanguageLogTag,
-            "Language saved: %s", FLocalization::LanguageCode(Language));
-        return true;
+        auto settings = GetDialogSettings();
+        settings.Language = Language;
+        return SaveDialogSettings(settings);
     }
 
     bool TryGetWindowPlacement(FWindowPlacement& OutPlacement)
@@ -1380,44 +1380,26 @@ namespace FUserSettings
 
     size_t GetImageConfigCacheCapacity()
     {
-        EnsureLoaded();
-
-        return Store().ImageConfigCacheCapacity;
+        return GetDialogSettings().ImageConfigCacheCapacity;
     }
 
-    void SetImageConfigCacheCapacity(size_t Capacity)
+    bool SetImageConfigCacheCapacity(size_t Capacity)
     {
-        EnsureLoaded();
-
-        const size_t constrained =
-            std::min(Capacity, kMaximumImageConfigCacheCapacity);
-
-        if (Store().ImageConfigCacheCapacity == constrained)
-        {
-            return;
-        }
-
-        Store().ImageConfigCacheCapacity = constrained;
-        Save();
+        auto settings = GetDialogSettings();
+        settings.ImageConfigCacheCapacity = Capacity;
+        return SaveDialogSettings(settings);
     }
 
     FThemePalette GetThemePalette()
     {
-        EnsureLoaded();
-        return Store().ThemePalette;
+        return GetDialogSettings().ThemePalette;
     }
 
-    void SetThemePalette(const FThemePalette& Palette)
+    bool SetThemePalette(const FThemePalette& Palette)
     {
-        EnsureLoaded();
-
-        if (Store().ThemePalette == Palette)
-        {
-            return;
-        }
-
-        Store().ThemePalette = Palette;
-        Save();
+        auto settings = GetDialogSettings();
+        settings.ThemePalette = Palette;
+        return SaveDialogSettings(settings);
     }
 
     FThemeColor GetThemeAccentColor()
@@ -1425,11 +1407,11 @@ namespace FUserSettings
         return GetThemePalette().Get(EThemeColorRole::Accent);
     }
 
-    void SetThemeAccentColor(const FThemeColor& Color)
+    bool SetThemeAccentColor(const FThemeColor& Color)
     {
         FThemePalette palette = GetThemePalette();
         palette.Get(EThemeColorRole::Accent) = Color;
-        SetThemePalette(palette);
+        return SetThemePalette(palette);
     }
 
     bool GetHistogramOverlayEnabled()

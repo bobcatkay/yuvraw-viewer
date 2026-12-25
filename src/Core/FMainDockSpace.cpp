@@ -2236,18 +2236,9 @@ void FMainDockSpace::RequestExportFiles(const std::vector<std::string>& Paths)
         }
     }
 
-    const std::string& first = Paths.front();
-    const auto plan = BuildExportLoadPlan(first, request);
-    const auto& candidate = plan.Configurations.front();
-    const auto preview = plan.Request.Attempts.front().Mode == EImageLoadMode::Automatic
-        ? FAsyncImageLoader::PreviewAutomaticParams(first) : candidate.LoadParams;
-    ExportPanel->Open(
-        request,
-        GetDefaultExportDirectory(first),
-        preview.Format,
-        preview.Width,
-        preview.Height,
-        candidate.DisplaySettings);
+    // 磁盘文件可能已被替换，缓存或文件名都不能决定当前尺寸。等首张图按导出规则
+    // 解码后再设置格式、颜色及默认宽度，避免把旧宽度当作用户指定的缩放目标。
+    ExportPanel->Open(request, GetDefaultExportDirectory(Paths.front()), EImageFormat::Unknown, 0, 0, {});
 }
 
 FMainDockSpace::FFileLoadPlan FMainDockSpace::BuildExportLoadPlan(
@@ -2695,6 +2686,53 @@ void FMainDockSpace::HandleShortcuts()
     }
 }
 
+std::vector<std::string> FMainDockSpace::BuildRecentFileLabels(const std::deque<std::string>& Paths)
+{
+    namespace fs = std::filesystem;
+    std::vector<fs::path> files;
+    for (const auto& path : Paths)
+    {
+        files.push_back(fs::u8path(path).lexically_normal());
+    }
+
+    std::vector<std::string> labels;
+    for (const auto& file : files)
+    {
+        // 从文件名向上找最长的公共后缀。共享文件名时至少显示一级父目录，
+        // 再多共享一级目录，就多显示一级；盘符不同的情况回退到完整父路径。
+        size_t depth = 0;
+        for (const auto& other : files)
+        {
+            if (&file == &other) continue;
+            auto a = file.end();
+            auto b = other.end();
+            size_t common = 0;
+            while (a != file.begin() && b != other.begin() && *--a == *--b)
+            {
+                ++common;
+            }
+            depth = std::max(depth, common);
+        }
+
+        std::string label = file.filename().u8string();
+        if (depth > 0)
+        {
+            fs::path suffix;
+            auto parent = file.parent_path();
+            while (depth > 0 && parent.has_filename())
+            {
+                suffix = suffix.empty() ? parent.filename() : parent.filename() / suffix;
+                parent = parent.parent_path();
+                --depth;
+            }
+            if (depth > 0) suffix = file.parent_path();
+            label += u8"  ·  " + (suffix.empty() ? std::string(".") : suffix.u8string());
+        }
+        labels.push_back(std::move(label));
+    }
+    return labels;
+}
+
 void FMainDockSpace::RenderRecentFilesMenu()
 {
     if (!ImGui::BeginMenu(FLocalization::Text(EUiText::RecentFiles)))
@@ -2711,12 +2749,13 @@ void FMainDockSpace::RenderRecentFilesMenu()
         // 拷贝一份再遍历：点击会修改 RecentFiles
         const std::deque<std::string> snapshot = RecentFiles;
 
-        for (const std::string& path : snapshot)
+        const auto labels = BuildRecentFileLabels(snapshot);
+        for (size_t i = 0; i < snapshot.size(); ++i)
         {
-            const std::string label =
-                std::filesystem::u8path(path).filename().u8string();
-
-            if (ImGui::MenuItem(label.c_str()))
+            const auto& path = snapshot[i];
+            // 文件顺序和可见后缀会随最近记录变化，键盘焦点始终绑定完整路径。
+            ImGui::PushID(path.c_str());
+            if (ImGui::MenuItem((labels[i] + "###recent-file").c_str()))
             {
                 OpenPath(path);
             }
@@ -2725,6 +2764,7 @@ void FMainDockSpace::RenderRecentFilesMenu()
             {
                 ImGui::SetTooltip("%s", path.c_str());
             }
+            ImGui::PopID();
         }
 
         ImGui::Separator();
@@ -2898,6 +2938,33 @@ void FMainDockSpace::RenderThemeSettings()
     ImGui::PopStyleVar();
 }
 
+EUiText FMainDockSpace::ApplySettingsDraft()
+{
+    FUserSettings::FDialogSettings settings;
+    settings.Language = SettingsLanguageDraft;
+    settings.TextureLoadOptions = SettingsTextureLoadOptionsDraft;
+    settings.ImageConfigCacheCapacity = static_cast<size_t>(std::max(0, SettingsCacheCapacityDraft));
+    settings.ThemePalette = SettingsThemePaletteDraft;
+    if (!FUserSettings::SaveDialogSettings(settings))
+    {
+        // 只撤销作用于全局样式的预览，保留取色器和所有输入，原样再次应用即可重试。
+        FUiTheme::ReloadPalette();
+        return EUiText::SettingsSaveFailed;
+    }
+
+    // 缩容会立即淘汰 LRU 条目，必须等设置文件替换成功后才能执行。
+    const auto saved = FUserSettings::GetDialogSettings();
+    FLocalization::SetLanguage(saved.Language);
+    FUiTheme::SetPalette(saved.ThemePalette);
+    SettingsTextureLoadOptionsDraft = saved.TextureLoadOptions;
+    SettingsCacheCapacityDraft = static_cast<int32_t>(saved.ImageConfigCacheCapacity);
+    ImageConfigCache.SetCapacity(saved.ImageConfigCacheCapacity);
+
+    // 缓存文件单独提交。即使设置值未变，也要允许上一次失败的缓存写入重试。
+    return PersistImageConfigCache("settings apply")
+        ? EUiText::SettingsSaved : EUiText::SettingsCacheSaveFailed;
+}
+
 void FMainDockSpace::RenderSettingsPopup()
 {
     if (bRequestSettingsPopup)
@@ -3057,54 +3124,13 @@ void FMainDockSpace::RenderSettingsPopup()
             FLocalization::Text(EUiText::Apply),
             ImVec2(FUiScale::Apply(kSettingsApplyButtonWidth), 0.0f)))
     {
-        if (!FUserSettings::SetLanguage(SettingsLanguageDraft))
+        const EUiText result = ApplySettingsDraft();
+        FToast::Show(FLocalization::Text(result));
+        if (result == EUiText::SettingsSaved)
         {
-            FToast::Show(FLocalization::Text(EUiText::LanguageSaveFailed));
-            ImGui::EndPopup();
-            ImGui::PopStyleVar(kSettingsStyleVarCount);
-            return;
+            bSettingsThemePreviewActive = false;
+            ImGui::CloseCurrentPopup();
         }
-        FLocalization::SetLanguage(SettingsLanguageDraft);
-        SettingsTextureLoadOptionsDraft.Normalize();
-        if (!FUserSettings::SetTextureLoadOptions(SettingsTextureLoadOptionsDraft))
-        {
-            FToast::Show(FLocalization::Text(EUiText::TextureSettingsSaveFailed));
-            ImGui::EndPopup();
-            ImGui::PopStyleVar(kSettingsStyleVarCount);
-            return;
-        }
-        const int32_t nonNegativeDraft =
-            std::max(0, SettingsCacheCapacityDraft);
-        const size_t capacity = std::min(
-            static_cast<size_t>(nonNegativeDraft),
-            FUserSettings::kMaximumImageConfigCacheCapacity);
-
-        ImageConfigCache.SetCapacity(capacity);
-        FUserSettings::SetImageConfigCacheCapacity(capacity);
-        SettingsCacheCapacityDraft = static_cast<int32_t>(capacity);
-
-        FUserSettings::SetThemePalette(SettingsThemePaletteDraft);
-        ReloadThemePaletteDraft();
-        bSettingsThemePreviewActive = false;
-
-        const bool bPersisted = PersistImageConfigCache("capacity change");
-
-        LOGI(
-            "Settings",
-            "Settings applied: cacheCapacity=%llu themeColors=%llu accent=#%02X%02X%02X",
-            static_cast<unsigned long long>(capacity),
-            static_cast<unsigned long long>(FUserSettings::kThemeColorRoleCount),
-            static_cast<uint32_t>(SettingsThemePaletteDraft.Get(
-                FUserSettings::EThemeColorRole::Accent).R),
-            static_cast<uint32_t>(SettingsThemePaletteDraft.Get(
-                FUserSettings::EThemeColorRole::Accent).G),
-            static_cast<uint32_t>(SettingsThemePaletteDraft.Get(
-                FUserSettings::EThemeColorRole::Accent).B));
-        FToast::Show(
-            bPersisted
-                ? FLocalization::Text(EUiText::SettingsSaved)
-                : FLocalization::Text(EUiText::SettingsCacheSaveFailed));
-        ImGui::CloseCurrentPopup();
     }
 
     ImGui::SameLine();

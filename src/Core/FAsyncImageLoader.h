@@ -214,9 +214,6 @@ public:
     /** 同步兼容入口：复用与后台线程完全相同的参数解析与解码规则。 */
     static FImageLoadResult DecodeOnCallingThread(FImageLoadRequest Request);
 
-    /// 导出预览只推断无头文件的参数，不在 UI 线程解码。
-    static FImageLoadParams PreviewAutomaticParams(const std::string& Path);
-
     /** 共享上传不可用时，在主线程完成回退纹理创建并记录耗时。 */
     static bool UploadTextureOnCallingThread(FImageLoadResult& Result);
 
