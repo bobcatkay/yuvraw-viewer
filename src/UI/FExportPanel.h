@@ -3,18 +3,21 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "Image/FDisplaySettings.h"
 #include "Image/FImageExporter.h"
 #include "Image/FImageFormat.h"
+#include "Image/FImageLoadParams.h"
 
 class FTexture;
 
 /** 后台生成的 SDR 缩略图；源尺寸单独保留，避免缩略图取整影响输出尺寸。 */
 struct FExportPreview
 {
+    FDisplaySettings Display;
     EImageFormat SourceFormat = EImageFormat::Unknown;
     int32_t SourceWidth = 0;
     int32_t SourceHeight = 0;
@@ -32,13 +35,16 @@ struct FExportRequest
     std::vector<std::string> SourcePaths;
 
     /**
-     * true = 直接用已经加载好的主图，不重新读盘
-     *
-     * 菜单"导出..."走这条路：用户此刻看到的可能是多帧文件里的第 N 帧，
-     * 也可能刚在属性面板改过 stride，重新按文件名解析一遍会得到另一幅图。
-     * 文件浏览器的批量导出则相反，必须逐个读盘。
+     * 菜单导出绑定打开弹窗时的像素代际，弱引用避免关闭弹窗后长期保留大图。
+     * 文件浏览器导出逐个读盘，默认使用各自的配置。
      */
     bool bUseLoadedImage = false;
+    std::weak_ptr<const FImageData> LoadedImage;
+    std::optional<FImageLoadParams> MainParams;
+    FDisplaySettings MainDisplay;
+    bool bUseMainSettings = false;
+    bool bOverrideMatrix = false;
+    bool bOverrideRange = false;
 };
 
 /**
@@ -106,6 +112,8 @@ public:
     void SetPreview(const FExportPreview& Preview);
 
 private:
+    friend struct FDocumentWorkflowTest;
+
     void RenderSourceSection();
     void RenderFormatSection();
     void RenderColorMatrixSection();

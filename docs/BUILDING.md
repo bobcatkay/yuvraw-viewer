@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/Generate-PublicFixture
 
 CPU suites cover format geometry, parameter parsing, loading boundaries, color references, sampling, settings/cache, asynchronous mailboxes, WebP, and export. The runner defines the current suite list. Public DNG input comes from an original generator. Synthetic fixtures default to `artifacts/public-fixtures/`; see [PUBLIC_FIXTURES.md](PUBLIC_FIXTURES.md) for parameters and expected images. No private originals from the maintainer are needed.
 
-The GPU script builds Debug, then checks hidden shared-context upload, registered formats, SDR color, and fp16 HDR numerics. A working OpenGL 3.3 driver is required; unavailable hardware remains unverified, regardless of CPU results. Physical HDR, primary/secondary display changes, and DPI need manual acceptance.
+The GPU script builds Debug and checks shared-context upload, registered formats, SDR color and fp16 HDR numerics. It then runs `TestDocumentWorkflow` in a hidden window with temporary user settings. This test covers failed loads and retries, comparison state, RAW export consistency and batch path collisions. A working OpenGL 3.3 driver is required. Physical HDR, primary/secondary display changes and DPI need manual acceptance.
 
 Record optional WIC codec results separately as pass, fail, or skipped because the codec is absent. WebP encoding can be checked independently, but system-decoder round trips depend on that codec. Never change mathematical reference values or loosen tolerances merely to pass tests.
 
@@ -73,7 +73,7 @@ The existing `tools/Convert-TestImages.ps1` performs batch conversion/analysis f
 | `--range` | limited, full |
 | `--primaries` | bt709, bt2020, p3, bt601-525, bt601-625 |
 | `--transfer` | sdr, bt1886, pq, hlg, linear |
-| `--tonemap` | clip, reinhard, aces |
+| `--tonemap` | clip, reinhard, aces for SDR output. With `--transfer sdr`, the viewer and exports always use clip. |
 | `--refwhite` | Reference-white luminance in nits |
 | `--exposure` | Exposure stops |
 | `--out-of-range` | Enable out-of-range highlighting |

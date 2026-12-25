@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "Image/FDisplaySettings.h"
@@ -10,6 +11,18 @@
 #include "gl/FTextureData.h"
 
 struct FImageLoadResult;
+
+/** 失败请求只保留可修正的来源信息，不借用上一张图的像素。 */
+struct FImageSource
+{
+    std::string FilePath;
+    FImageLoadParams Params;
+    FDisplaySettings Display;
+    uint64_t FileSize = 0;
+
+    bool IsSelfDescribing() const;
+    uint64_t GetImageSize() const;
+};
 
 /**
  * 当前打开的图像"文档"
@@ -50,10 +63,9 @@ public:
     /**
      * 原子提交后台准备好的文件、参数、CPU 像素与 GPU 纹理。
      *
-     * 成功时四者在同一主线程调用中一起替换并只触发一次 OnChanged；失败时保留上一幅
-     * 可显示资源，但提交本次尝试的路径、参数与错误，允许用户继续在属性面板修正。
+     * 成功时一并替换显示设置和资源。失败时旧图只可预览，属性面板编辑独立的失败草稿。
      */
-    bool CommitLoadResult(FImageLoadResult&& Result);
+    bool CommitLoadResult(FImageLoadResult&& Result, const FDisplaySettings* Settings = nullptr);
 
     /**
      * 直接塞入一份现成的图像数据（不来自文件）。
@@ -70,7 +82,7 @@ public:
      * 接管另一固定槽位的完整内容并清空来源，不重新解码或上传纹理。
      * 两个槽位的 OnChanged 保持不变且不触发；调用方完成视图迁移后统一同步面板。
      */
-    void TakeContentFrom(FImageDocument& Source);
+    void TakeContentFrom(FImageDocument& Other);
 
     /**
      * 更新加载参数。若参数确实发生变化且已打开文件，会自动重新加载。
@@ -78,26 +90,31 @@ public:
      */
     bool SetParams(const FImageLoadParams& InParams);
 
-    const FImageLoadParams& GetParams() const { return Params; }
+    const FImageLoadParams& GetParams() const { return Source.Params; }
+    const FImageSource& GetEditSource() const { return FailedLoad ? *FailedLoad : Source; }
+    bool HasFailedLoad() const { return FailedLoad.has_value(); }
 
     /**
      * 显示设置（色彩标准/范围/通道隔离）。只影响着色器 uniform，
      * 因此改动不会触发重新加载。每个文档一份，并排对比时两侧可以各自设置。
      */
-    const FDisplaySettings& GetDisplaySettings() const { return Display; }
-    void SetDisplaySettings(const FDisplaySettings& InDisplay) { Display = InDisplay; }
+    const FDisplaySettings& GetDisplaySettings() const { return Source.Display; }
+    void SetDisplaySettings(const FDisplaySettings& InDisplay)
+    {
+        (FailedLoad ? *FailedLoad : Source).Display = InDisplay;
+    }
 
     /**
      * 当前文件是否自带文件头（PNG/JPEG/BMP/WebP…）
      *
      * 这类文件的格式与尺寸由文件本身描述，UI 应当把加载参数置为只读。
      */
-    bool IsSelfDescribing() const;
+    bool IsSelfDescribing() const { return Source.IsSelfDescribing(); }
 
     /**
      * 当前文件的字节数。未打开时为 0
      */
-    uint64_t GetFileSize() const { return FileSize; }
+    uint64_t GetFileSize() const { return Source.FileSize; }
 
     /**
      * 按当前参数算出的图像字节数。参数无效、或文件自带文件头时为 0
@@ -108,7 +125,7 @@ public:
      * 自带文件头的格式返回 0 是有意的：解码后的像素字节数和压缩文件大小没有可比性，
      * 拿去和文件大小对账只会给出误导性的"参数不对"提示。
      */
-    uint64_t GetImageSize() const;
+    uint64_t GetImageSize() const { return Source.GetImageSize(); }
 
     /**
      * 上一次加载失败的原因（可直接显示给用户），成功时为空串
@@ -119,11 +136,13 @@ public:
     const std::string& GetLastError() const { return LastError; }
 
     const FImageData* GetImageData() const { return ImageData.get(); }
+    std::shared_ptr<const FImageData> GetImageSnapshot() const { return ImageData; }
 
     FTextureData* GetTextureData() const { return TextureData.get(); }
 
-    const std::string& GetFilePath() const { return FilePath; }
+    const std::string& GetFilePath() const { return Source.FilePath; }
 
+    /// 仅完整提交且没有待修正请求的文档可导出、比较和归档。
     bool IsValid() const;
 
     /**
@@ -137,14 +156,12 @@ private:
      */
     bool UpdateTexture();
 
-    std::string FilePath;
-    FImageLoadParams Params;
-    FDisplaySettings Display;
+    FImageSource Source;
+    std::optional<FImageSource> FailedLoad;
 
-    std::unique_ptr<FImageData> ImageData;
+    // 直方图和后台任务可以延长只读像素的寿命，GPU 资源始终留在主线程。
+    std::shared_ptr<const FImageData> ImageData;
     std::unique_ptr<FTextureData> TextureData;
-
-    uint64_t FileSize;
 
     std::string LastError;
 

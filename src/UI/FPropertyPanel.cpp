@@ -435,6 +435,7 @@ void FPropertyPanel::RenderImageInfo()
     if (!LoadError.empty())
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.85f, 0.25f, 0.25f, 1.0f));
+        ImGui::TextWrapped("%s", SourceFile.c_str());
         ImGui::TextWrapped("%s", FLocalization::Translate(LoadError.c_str()));
         ImGui::PopStyleColor();
     }
@@ -1675,7 +1676,7 @@ void FPropertyPanel::RenderTransferSettings()
     ImGui::BeginDisabled(!bNonSdr);
 
     const char* toneMapNames[] = { FLocalization::Text(EUiText::Clip), "Reinhard", "ACES" };
-    int32_t toneMapIndex = static_cast<int32_t>(SelectedDisplay.ToneMap);
+    int32_t toneMapIndex = static_cast<int32_t>(SelectedDisplay.GetSdrOutputToneMap());
 
     ImGui::SetNextItemWidth(kItemWidth);
 
@@ -1690,7 +1691,7 @@ void FPropertyPanel::RenderTransferSettings()
         ImGui::SetTooltip(FLocalization::Text(EUiText::ToneMappingHelp));
     }
 
-    if (SelectedDisplay.ToneMap == EToneMapOperator::Reinhard)
+    if (SelectedDisplay.GetSdrOutputToneMap() == EToneMapOperator::Reinhard)
     {
         float white = SelectedDisplay.ToneMapWhite;
 

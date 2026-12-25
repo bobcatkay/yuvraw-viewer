@@ -32,10 +32,10 @@
 5. 后台上传后执行 `glFenceSync`，紧接 `glFlush`；主线程 `Poll` 用零超时
    `glClientWaitSync`，未就绪就留到下一帧，不能阻塞等待。fence 创建失败只允许在工作线程
    `glFinish`，fence 等待失败则丢弃后台纹理并在主 Context 重建。
-6. CPU 像素和 GPU 纹理由 `FImageDocument::CommitLoadResult` 在主线程同一临界点换代，
-   `OnChanged` 只触发一次。加载期间继续显示旧图，`FImageViewer` 只在自身画布叠加动画；
-   文件浏览器和“继续打开”始终可交互。
-7. 差值/导出的 `FAsyncJob` 会直接读取文档像素。它运行时允许图片线程继续准备，但主线程
+6. 在主线程调用 `FImageDocument::CommitLoadResult`。成功后来源、显示设置、CPU 像素和 GPU 纹理
+   一起换代，失败只写入可编辑草稿和错误。两种情况都只触发一次 `OnChanged`。
+   加载期间继续显示旧图和画布局部动画，文件浏览器仍可交互。
+7. 差值与导出共用 `FAsyncJob`。它运行时允许图片线程继续准备，但主线程
    必须推迟提交，直到 `FAsyncJob::Poll` 完成。主图尚未准备时的对比图请求则保留一个最新
    延后意图，不能反过来取消主图（命令行 `主图 + --compare` 依赖此规则）。
 8. 每次完成日志记录 backend / queue / inspect / decode / preview CPU / worker upload submit / main fallback submit / commit / total；
@@ -92,9 +92,13 @@ FRenderer 的初始化失败路径也必须清理已创建的 ImGui Context 和�
 3. 忙碌时跳过 `HandleShortcuts()`，`HandleDroppedPaths()` 也直接丢弃 ——
    这两条不走控件，置灰拦不住
 
-**置灰不只是视觉反馈，也是一条安全边界**：工作线程直接读着文档里的像素
-（`FExportJob::LoadedImage` 就是裸指针，不拷贝），此刻换帧 / 改 stride / 打开新文件
-都会把那块内存换掉。要放开界面就得先改成拷贝一份再交给线程。
+差值任务仍借用两份文档的像素指针，因此必须延后关闭与加载提交。当前图导出在打开弹窗时
+以弱引用绑定像素，确认时验证显示文档并锁定为 `shared_ptr<const FImageData>`。
+文件列表导出在主线程为每个文件构造参数快照，工作线程逐个解码，不能直接访问文档或缓存。
+
+直方图独立使用 `FSourceHistogramTask`，不触发忙碌遮罩。工作线程只持有只读像素和采样上下文，
+每 1024 点检查取消。主线程仅保留一个在途计算和最新输入，先收回旧任务再复用取消标志。
+面板隐藏时只轮询，不发起新计算。析构时先取消再等待，避免工作线程访问已销毁的标志。
 
 `FAsyncJob` 必须是 `FMainDockSpace` 的**最后一个成员** —— 成员按声明逆序析构，
 它得先于几个文档销毁，因为它的析构函数会等工作线程结束。

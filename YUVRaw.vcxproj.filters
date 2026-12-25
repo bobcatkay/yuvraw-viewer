@@ -152,6 +152,9 @@
     <ClCompile Include="src\Image\FImageSampler.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="src\Image\FSourceHistogram.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="src\Image\FWicImageLoader.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -236,6 +239,9 @@
       <Filter>UI</Filter>
     </ClInclude>
     <ClInclude Include="src\UI\FImageViewer.h">
+      <Filter>UI</Filter>
+    </ClInclude>
+    <ClInclude Include="src\UI\FProbeTable.h">
       <Filter>UI</Filter>
     </ClInclude>
     <ClInclude Include="src\UI\FPropertyPanel.h">
@@ -329,6 +335,9 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="src\Image\FCodeHistogram.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Image\FSourceHistogram.h">
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="src\Image\FColorTransform.h">

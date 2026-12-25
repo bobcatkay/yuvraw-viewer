@@ -67,7 +67,7 @@ namespace FImageSampler
      * 一幅图 + 一套显示设置展开后的采样上下文
      *
      * YUV 矩阵与色彩管线（含原色矩阵的 3x3 求逆）在这里只算一次。
-     * **批量采样一定要先 MakeContext 再复用**：直方图要取 25 万个点，
+     * **批量采样一定要先 MakeContext 再复用**：精确直方图要遍历整张图，
      * 每点重建一次矩阵会把这件本来只算一次的事变成实打实的卡顿。
      */
     struct FSampleContext
@@ -83,6 +83,9 @@ namespace FImageSampler
 
         int32_t MaxValue = 255;
         int32_t SampleShift = 0;
+
+        /// 仅供直方图使用，跳过显示变换，此时 Rgb 和 LinearNits 不可用。
+        bool bSourceOnly = false;
     };
 
     /**

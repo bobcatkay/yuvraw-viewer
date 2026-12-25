@@ -1,7 +1,9 @@
 // CPU 像素转换的离线真值测试。不依赖 OpenGL / ImGui。
+#include "Image/FImageCompare.h"
 #include "Image/FImageData.h"
 #include "Image/FImageFormatDesc.h"
 #include "Image/FImageSampler.h"
+#include "UI/FProbeTable.h"
 
 #include <algorithm>
 #include <array>
@@ -587,6 +589,146 @@ namespace
             bSampled && RgbNear(sample.SourceRgb, r, g, b) && RgbNear(sample.Rgb, r, g, b));
     }
 
+    void TestProbeTable()
+    {
+        constexpr EBayerPattern kPattern = EBayerPattern::RGGB;
+        constexpr uint8_t kChromaCenter = 1 << (kBitsPerByte - 1);
+        constexpr uint8_t kYuvCodes[] = {
+            kLimitedBlack8, kLimitedBlack8, kLimitedBlack8, kLimitedBlack8, kChromaCenter, kChromaCenter + 1 };
+        constexpr uint8_t kRgbaCodes[] = { kRedLevel, kGreenLevel, kBlueLevel, kByteMaximum };
+
+        FImageData nv12, nv21, p010, rgba, packed, bayer;
+        for (FImageData* image : { &nv12, &nv21 })
+        {
+            image->SetSize(kNeutralYuvWidth, kNeutralYuvHeight);
+            image->SetFormat(image == &nv12 ? EImageFormat::NV12 : EImageFormat::NV21);
+            image->SetPixelData(kYuvCodes, sizeof(kYuvCodes));
+        }
+        MakeNeutralYuv16(p010, EImageFormat::P010,
+                         kRawEffectiveBits, kRawHighAlignmentShift, kP010HighlightLuma);
+        rgba.SetSize(1, 1);
+        rgba.SetFormat(EImageFormat::RGBA8);
+        rgba.SetPixelData(kRgbaCodes, sizeof(kRgbaCodes));
+        packed.SetSize(1, 1);
+        packed.SetFormat(EImageFormat::RGB10A2);
+        packed.SetPixelData(kRgb10A2FirstPixelBytes.data(), kRgb10A2FirstPixelBytes.size());
+        MakeConstantColorBayer(bayer, kPattern);
+
+        const auto language = FLocalization::GetLanguage();
+        FLocalization::SetLanguage(FLocalization::ELanguage::English);
+        FProbeTable table;
+        std::string tsv;
+        const FDisplaySettings mainDisplay;
+        FDisplaySettings compareDisplay;
+        const auto build = [&](const FImageData& Main, const FImageData& Compare,
+                               EBayerPattern ComparePattern = EBayerPattern::RGGB, int32_t X = 0) {
+            FPixelSample a, b;
+            CheckCondition(u8"探针取样",
+                FImageSampler::SamplePixel(Main, X, 0, mainDisplay, kPattern, a)
+                && FImageSampler::SamplePixel(Compare, X, 0, compareDisplay, ComparePattern, b));
+            table.Build({ a, FImageFormatDesc::Get(Main.GetFormat()), mainDisplay, kPattern },
+                        { b, FImageFormatDesc::Get(Compare.GetFormat()), compareDisplay, ComparePattern });
+            tsv.clear();
+            table.AppendTsv(tsv);
+        };
+        const auto noDelta = [&] {
+            return table.bHasUnpairedChannels && std::all_of(table.Rows.begin(), table.Rows.end(),
+                [](const auto& Row) { return Row[FProbeTable::Difference] == "-"; });
+        };
+        build(nv12, rgba);
+        CheckCondition(u8"NV12 与 RGBA8 分行保留全部原始分量",
+            noDelta() && tsv.find(u8"Y Limited 8-bit [0–255]\t16\t-\t-\r\n") != std::string::npos
+            && tsv.find(u8"R 8-bit [0–255]\t-\t100\t-\r\n") != std::string::npos
+            && tsv.find(u8"A 8-bit [0–255]\t-\t255\t-\r\n") != std::string::npos);
+        build(p010, nv12);
+        CheckCondition(u8"P010 与 NV12 同名分量量程不同",
+            noDelta() && tsv.find(u8"Y Limited 10-bit [0–1023]\t800\t-\t-\r\n") != std::string::npos
+            && tsv.find(u8"Y Limited 8-bit [0–255]\t-\t16\t-\r\n") != std::string::npos);
+        build(bayer, bayer, EBayerPattern::BGGR, 1);
+        CheckCondition(u8"不同 CFA 的绿色通道不可直接相减",
+            noDelta() && tsv.find("RGGB G") != std::string::npos && tsv.find("BGGR G") != std::string::npos);
+        build(packed, rgba);
+        CheckCondition(u8"RGB10_A2 与 RGBA8 分别保留 Alpha 量程",
+            noDelta() && tsv.find(u8"A 2-bit [0–3]\t2\t-\t-\r\n") != std::string::npos
+            && tsv.find(u8"A 8-bit [0–255]\t-\t255\t-\r\n") != std::string::npos);
+        compareDisplay.ColorRange = EColorRange::Full;
+        build(nv12, nv21);
+        CheckCondition(u8"Full 与 Limited 不直接相减", noDelta());
+        compareDisplay.ColorRange = mainDisplay.ColorRange;
+        compareDisplay.ExposureStops = kChangedExposureStops;
+        FLocalization::SetLanguage(FLocalization::ELanguage::SimplifiedChinese);
+        build(nv12, nv21);
+        CheckCondition(u8"NV12 与 NV21 按逻辑分量相减且不受曝光影响",
+            !table.bHasUnpairedChannels && tsv.find(u8"分量\t主图\t对比图\t差值\r\n") == 0
+            && tsv.find(u8"Y Limited 8 位 [0–255]\t16\t16\t0\r\n") != std::string::npos
+            && tsv.find(u8"U Limited 8 位 [0–255]\t128\t129\t-1\r\n") != std::string::npos
+            && tsv.find(u8"V Limited 8 位 [0–255]\t129\t128\t+1\r\n") != std::string::npos);
+        FLocalization::SetLanguage(language);
+    }
+
+    void TestDifferenceInputs()
+    {
+        FDisplaySettings before;
+        const auto checkChange = [&](const char* Label, auto Change, bool Expected = true) {
+            FDisplaySettings after = before;
+            Change(after);
+            CheckCondition(Label, FImageCompare::ConversionChanged(before, after) == Expected);
+        };
+        checkChange(u8"矩阵影响差值", [](auto& D) { D.ColorSpace = EColorSpace::BT709; });
+        checkChange(u8"量化范围影响差值", [](auto& D) { D.ColorRange = EColorRange::Full; });
+        checkChange(u8"传输函数影响差值", [](auto& D) { D.Transfer = EColorTransfer::PQ; });
+        checkChange(u8"曝光影响差值", [](auto& D) { D.ExposureStops = kChangedExposureStops; });
+        checkChange(u8"通道隔离不影响差值", [](auto& D) { D.ChannelView = EChannelView::Channel1; }, false);
+        checkChange(u8"SDR 忽略 HDR 映射偏好", [](auto& D) { D.ToneMap = EToneMapOperator::ACES; }, false);
+        before.Transfer = EColorTransfer::PQ;
+        checkChange(u8"PQ 色调映射影响差值", [](auto& D) { D.ToneMap = EToneMapOperator::ACES; });
+        before = FDisplaySettings();
+        checkChange(u8"启用 RAW 校正影响差值", [](auto& D) { D.Raw.bEnabled = true; });
+        checkChange(u8"未启用的白平衡不影响差值", [](auto& D) { D.Raw.WhiteBalance[0] = kQuadRedGain; }, false);
+        before.Raw.bEnabled = true;
+        checkChange(u8"RAW 白平衡影响差值", [](auto& D) { D.Raw.WhiteBalance[0] = kQuadRedGain; });
+        checkChange(u8"RAW 黑电平影响差值", [](auto& D) { D.Raw.BlackLevel = kQuadBlackLevels; });
+        checkChange(u8"RAW 矩阵影响差值", [](auto& D) { D.Raw.Ccm[1] = 1.0f; });
+        checkChange(u8"RAW 参数来源不影响差值", [](auto& D) { D.Raw.bConfigured = true; }, false);
+
+        // 同一组 NV12 码值在 Limited 下是黑色，在 Full 下与黑图逐通道相差 16。
+        constexpr uint8_t kNeutral = 1 << (kBitsPerByte - 1);
+        constexpr uint8_t kYuvBlack[] = {
+            kLimitedBlack8, kLimitedBlack8, kLimitedBlack8, kLimitedBlack8, kNeutral, kNeutral };
+        constexpr uint8_t kRgbBlack[kNeutralYuvLumaCount * kRgbChannelCount] = {};
+        FImageData yuv, rgb;
+        yuv.SetSize(kNeutralYuvWidth, kNeutralYuvHeight);
+        yuv.SetFormat(EImageFormat::NV12);
+        yuv.SetPixelData(kYuvBlack, sizeof(kYuvBlack));
+        rgb.SetSize(kNeutralYuvWidth, kNeutralYuvHeight);
+        rgb.SetFormat(EImageFormat::RGB8);
+        rgb.SetPixelData(kRgbBlack, sizeof(kRgbBlack));
+        FDisplaySettings display;
+        FCompareStats limitedStats, fullStats, amplifiedStats;
+        const auto diff = [&](float Gain, FCompareStats& OutStats) {
+            return FImageCompare::ComputeDiff(yuv, rgb, Gain, display, kDefaultBayerPattern, OutStats);
+        };
+        const auto limited = diff(1.0f, limitedStats);
+        CheckCondition(u8"Limited 黑色与 RGB 黑色完全一致",
+            limited && limitedStats.bValid && limitedStats.DiffPixelCount == 0 && limitedStats.PSNR < 0.0);
+        display.ColorRange = EColorRange::Full;
+        const auto full = diff(1.0f, fullStats);
+        constexpr double kExpectedPsnr = 24.04840395556061; // 20 log10(255 / 16)
+        constexpr double kPsnrTolerance = 1e-9;
+        CheckCondition(u8"切换 Full 后统计与图像均反映新范围",
+            full && fullStats.bValid && fullStats.MaxAbsDiff == kLimitedBlack8
+            && fullStats.DiffPixelCount == kNeutralYuvLumaCount
+            && std::fabs(fullStats.PSNR - kExpectedPsnr) < kPsnrTolerance
+            && full->GetPixelData()[0] == kLimitedBlack8);
+        constexpr int32_t kGain = 4;
+        const auto amplified = diff(kGain, amplifiedStats);
+        CheckCondition(u8"仅改变增益时放大差值图并保留 PSNR 等统计",
+            amplified && amplifiedStats.bValid && amplified->GetPixelData()[0] == kLimitedBlack8 * kGain
+            && amplifiedStats.PSNR == fullStats.PSNR && amplifiedStats.MaxAbsDiff == fullStats.MaxAbsDiff
+            && amplifiedStats.MeanAbsDiff == fullStats.MeanAbsDiff
+            && amplifiedStats.DiffPixelCount == fullStats.DiffPixelCount);
+    }
+
     void TestRgb10A2Sampling()
     {
         FImageData image;
@@ -719,6 +861,10 @@ int main()
 
     std::printf("\n=== RGB10_A2 packed 采样 ===\n");
     TestRgb10A2Sampling();
+
+    std::printf(u8"\n=== 平铺取样与差值统计 ===\n");
+    TestProbeTable();
+    TestDifferenceInputs();
 
     std::printf(u8"\n=== 源 RGB 码值与有效位深 ===\n");
     TestP010SourceRgbBeforeDisplay();

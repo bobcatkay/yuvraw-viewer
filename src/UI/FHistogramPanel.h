@@ -1,27 +1,20 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
-#include "Image/FCodeHistogram.h"
-#include "Image/FDisplaySettings.h"
-#include "Image/FImageFormat.h"
-
-class FImageData;
+#include "Image/FSourceHistogram.h"
 
 /**
  * 直方图面板
  *
- * 统计在 CPU 侧完成，只在图像或色彩设置变化时重算一次，不是每帧算。
- * 大图会降采样：直方图看的是分布形状，全量统计和采样 25 万点的结果肉眼无法区分。
+ * 后台按源图与有效参数计算，大图先发布分层采样预览，再替换为全量结果。
  * 统计传输函数前的源 RGB 码值，按实际有效位深分桶，绘制时汇总可见码值区间。
  */
 class FHistogramPanel
 {
 public:
-    /// 大图降采样后的目标采样点数
-    static constexpr int32_t kTargetSampleCount = 250000;
-
     FHistogramPanel();
 
     void Render();
@@ -34,7 +27,7 @@ public:
      * 调用方需在图像变化或色彩设置变化后主动调用。
      */
     void Rebuild(
-        const FImageData* ImageData,
+        std::shared_ptr<const FImageData> ImageData,
         const FDisplaySettings& Display,
         EBayerPattern BayerPattern);
 
@@ -47,14 +40,7 @@ private:
     void RenderAxis() const;
     void RenderRangeCounts(const FCodeHistogram& Histogram, const char* Label) const;
 
-    FCodeHistogram Red;
-    FCodeHistogram Green;
-    FCodeHistogram Blue;
-    FCodeHistogram Luma;
-
-    bool bHasData;
-    int64_t SampleCount;
-    int32_t SampleStep;      ///< 降采样步长，1 表示全量统计
+    FSourceHistogramTask Task;
 
     /// 是否把四条曲线画在同一张图里
     bool bOverlay;

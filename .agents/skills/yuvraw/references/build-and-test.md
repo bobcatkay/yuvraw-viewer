@@ -104,14 +104,16 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1
 | `TestRawImageLoader` | packed 真值、字节序/位深、stride、尺寸/内存边界、公共样例字节与两帧串接时只读首帧 |
 | `TestFormatDesc` | 格式描述表：平面几何 / 帧大小 / stride / 名字查找 |
 | `TestResolutionGuess` | 由文件大小反推分辨率：候选排序、stride 反演、跨格式提示 |
-| `TestColorPipeline` | 色彩管线：PQ/HLG/sRGB 传输函数、原色矩阵、色调映射、**直通恒等**、直通路径的超范围高亮、HDR 保色相限幅 |
+| `TestColorPipeline` | PQ/HLG/sRGB 传输函数、原色矩阵、切回 SDR 后固定裁剪、直通恒等、超范围高亮、HDR 保色相限幅 |
+| `TestCodeHistogram` | 棋盘和条纹分层采样、全量计数、源参数变化与异步换图 |
+| `TestImageSampler` | 源码值、Bayer 插值、异构探针通道配对与复制、差值转换参数和增益 |
 | `TestWindowPlacement` | 主窗口客户区按原生 frame 约束到工作区：1080p、高 DPI、负坐标副屏 |
 | `TestImageViewSettings` | 对比视图同步：复制显示模式、缩放与平移，同时保留目标图片自己的旋转与镜像 |
 | `TestImageConfigCache` | 图片属性 LRU：容量淘汰、全字段跨进程持久化、损坏文件拒绝 |
 | `TestDirectoryImagePropertyHistory` | 同目录同后缀上一张主图属性继承：后缀隔离、自描述格式、文件大小不匹配回退 |
 | `TestAsyncImageLoadMailbox` | 异步切图请求邮箱：代际递增、只保留最新待处理请求、取消失效与有界队列 |
 | `TestWebpEncoder` | 自研无损 WebP 编码器：编码后用**系统 WIC 解码器**读回来逐像素比对 |
-| `TestImageExporter` | 导出全流程：带 padding 的 NV21 → RGB → 缩放 → PNG/BMP/WebP/JPEG，读回比对 |
+| `TestImageExporter` | 带 padding 的 NV21、整批路径冲突与输入保护、大倍率和非整数缩小、PNG/BMP/WebP/JPEG 读回 |
 
 **改动 `FImageFormatDesc`、新增格式、动过 `FColorTransform` / `FWebpEncoder` / `FImageExporter` 后必须跑一遍。**
 
@@ -123,7 +125,7 @@ BT.2020→BT.709 矩阵的九个值、由 xy 现算出的 BT.709 亮度系数 0.
 
 新增套件时往 `$suites` 里加一项即可（`Libs` 留空表示只链默认库）。
 
-默认执行 19 套 CPU 测试，`-SuiteNames` 可选套件。加载边界静态分析与 ASan：
+默认执行 `$suites` 中的 CPU 套件及公共 DNG 验证，`-SuiteNames` 可选套件。
 
 ```powershell
 & ./tests/run_tests.ps1 -SuiteNames TestWicImageLoader,TestRawImageLoader,TestDngImageLoader -Analyze
@@ -158,7 +160,7 @@ YUVRaw.exe hdr.yuv --format P010 --matrix bt2020 --primaries bt2020 --transfer p
 | `--range` | `limited` / `full` |
 | `--primaries` | `bt709` / `bt2020` / `p3` / `bt601-525` / `bt601-625` |
 | `--transfer` | `sdr` / `bt1886` / `pq` / `hlg` / `linear` |
-| `--tonemap` | `clip` / `reinhard` / `aces` |
+| `--tonemap` | `clip` / `reinhard` / `aces`，SDR 输入转 SDR 输出时固定使用 `clip` |
 | `--refwhite` | 参考白 nit（默认 **203** = BT.2408 图形白，仅 PQ/HLG 有意义） |
 | `--exposure` | 曝光档数 |
 | `--out-of-range` | 打开超范围高亮 |
@@ -191,8 +193,10 @@ GPU/CPU 采样比对及可见性；RGB10_A2 用例覆盖低于、等于、超过
 | 组 | 覆盖 | CPU 真值来源 | 目标 |
 |---|---|---|---|
 | 格式（`BuildCases()` 动态生成） | 字节 → R'G'B'，`uPipelineEnabled = 0` | `FImageSampler::ConvertToRgb8` | RGBA8 FBO |
-| 色彩管线 · SDR（17 条） | EOTF / 原色 / 曝光 / 色调映射 / 高亮 | 同上（内部就是 `ApplyPipeline`） | RGBA8 FBO |
+| 色彩管线 · SDR（18 条） | EOTF / 原色 / 曝光 / 色调映射与切回 SDR / 高亮 | 同上（内部就是 `ApplyPipeline`） | RGBA8 FBO |
 | 色彩管线 · HDR（7 条） | `uOutputMode = 1` 的 scRGB 分支 | 直接调 `ApplyPipeline` | **RGBA16F** FBO |
+
+脚本最后复用 Debug x64 的对象文件，在隐藏窗口运行 `TestDocumentWorkflow`。测试将 APPDATA 和 LOCALAPPDATA 指向本次创建的临时目录，验证失败草稿、对比图重试与关闭、差值失效、导出来源校验、批量避让和带 padding 与多帧 TXT 的 RAW 导出读回。
 
 HDR 那组必须用 fp16：`uOutputMode = 1` 写出的是扩展 sRGB 编码值，可以 > 1 也可以为负，
 8bit UNORM 会把它钳掉。源固定用 RGB8，这样"非线性 R'G'B'"就等于字节 /255，

@@ -961,9 +961,20 @@ bool FAsyncImageLoader::IsSharedUploadAvailable() const
     return Impl && Impl->IsSharedUploadAvailable();
 }
 
+FImageLoadParams FAsyncImageLoader::PreviewAutomaticParams(const std::string& Path)
+{
+    if (FImageLoaderFactory::IsSelfDescribingFile(Path))
+    {
+        return {};
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(std::filesystem::u8path(Path), ec);
+    return ResolveAutomaticParams(Path, ec ? 0 : size, false);
+}
+
 FImageLoadResult FAsyncImageLoader::DecodeOnCallingThread(FImageLoadRequest Request)
 {
-    Request.TextureLoadOptions = FUserSettings::GetTextureLoadOptions();
+    // 导出线程也使用此入口。需要 GPU 上传的调用方在主线程传入纹理策略。
     if (Request.EnqueuedAt.time_since_epoch().count() == 0)
     {
         Request.EnqueuedAt = std::chrono::steady_clock::now();

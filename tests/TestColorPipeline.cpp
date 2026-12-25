@@ -11,6 +11,7 @@
 
 #include "Image/FColorTransform.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -585,6 +586,38 @@ namespace
               overRange[0] == 1.0f && overRange[1] == 0.0f && overRange[2] == 0.0f);
     }
 
+    void TestSdrAfterToneMapping()
+    {
+        constexpr float kExposureStops = 1.0f;
+        constexpr std::array<float, 3> kTestPixel = { 0.25f, 0.5f, 0.75f };
+        constexpr EToneMapOperator kPreferences[] = {
+            EToneMapOperator::ACES, EToneMapOperator::Reinhard
+        };
+
+        FDisplaySettings direct;
+        direct.ExposureStops = kExposureStops;
+        direct.Primaries = EColorPrimaries::BT2020;
+        auto expected = kTestPixel;
+        FColorTransform::ApplyPipeline(FColorTransform::BuildPipeline(direct), expected.data());
+
+        for (const auto preference : kPreferences)
+        {
+            FDisplaySettings display = direct;
+            display.Transfer = EColorTransfer::PQ;
+            display.ToneMap = preference;
+            display.Transfer = EColorTransfer::SDR;
+            const auto pipeline = FColorTransform::BuildPipeline(display);
+            auto actual = kTestPixel;
+            FColorTransform::ApplyPipeline(pipeline, actual.data());
+            Check(u8"切回 SDR 后曝光与原色转换不受留存映射影响",
+                pipeline.bEnabled && pipeline.ToneMap == static_cast<int32_t>(EToneMapOperator::Clip)
+                && expected == actual);
+            display.Transfer = EColorTransfer::PQ;
+            Check(u8"重新选择 PQ 恢复映射偏好",
+                FColorTransform::BuildPipeline(display).ToneMap == static_cast<int32_t>(preference));
+        }
+    }
+
     void TestToneMap()
     {
         std::printf("\n=== 色调映射算子 ===\n");
@@ -635,6 +668,7 @@ int main()
     TestHdrOutput();
     TestOutOfGamut();
     TestToneMap();
+    TestSdrAfterToneMapping();
 
     std::printf("\n");
 

@@ -9,6 +9,23 @@
 
 namespace FImageCompare
 {
+    bool ConversionChanged(const FDisplaySettings& Before, const FDisplaySettings& After)
+    {
+        const auto& a = Before.Raw;
+        const auto& b = After.Raw;
+        return Before.ColorSpace != After.ColorSpace || Before.ColorRange != After.ColorRange ||
+            Before.Primaries != After.Primaries || Before.Transfer != After.Transfer ||
+            Before.ReferenceWhiteNits != After.ReferenceWhiteNits || Before.HlgPeakNits != After.HlgPeakNits ||
+            Before.ExposureStops != After.ExposureStops || Before.bShowOutOfRange != After.bShowOutOfRange ||
+            Before.GetSdrOutputToneMap() != After.GetSdrOutputToneMap() ||
+            Before.ToneMapWhite != After.ToneMapWhite ||
+            a.bEnabled != b.bEnabled || (a.bEnabled && (
+                a.BlackLevel != b.BlackLevel || a.WhiteLevel != b.WhiteLevel ||
+                a.WhiteBalance != b.WhiteBalance || a.bApplyCcm != b.bApplyCcm ||
+                a.Ccm != b.Ccm || a.CcmLayout != b.CcmLayout ||
+                a.CcmOutput != b.CcmOutput || a.bEncodeSrgb != b.bEncodeSrgb));
+    }
+
     std::unique_ptr<FImageData> ComputeDiff(
         const FImageData& A,
         const FImageData& B,

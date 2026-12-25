@@ -38,6 +38,9 @@ struct FCompareStats
 
 namespace FImageCompare
 {
+    /// 比较两次 RGB8 转换使用的参数，排除仅影响画布的通道选择和 RAW 配置来源。
+    bool ConversionChanged(const FDisplaySettings& Before, const FDisplaySettings& After);
+
     /**
      * 计算两幅图的差值图与统计量
      *

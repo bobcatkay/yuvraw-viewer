@@ -2,11 +2,7 @@
 #include "FHistogramPanel.h"
 
 #include "Core/FUserSettings.h"
-#include "Image/FImageData.h"
-#include "Image/FImageFormatDesc.h"
-#include "Image/FImageSampler.h"
 #include "FUiScale.h"
-#include "Util.h"
 
 #include <imgui.h>
 
@@ -15,10 +11,11 @@
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <utility>
 
 namespace
 {
-    constexpr const char* kHistogramLogTag = "Histogram";
+    constexpr double kPercentageScale = 100.0;
     constexpr int32_t kHistogramChannelCount = 4;
     constexpr float kHistogramPlotHeight = 80.0f;
     constexpr float kMinimumPlotExtent = 1.0f;
@@ -34,18 +31,15 @@ namespace
     constexpr uint32_t kBluePlotColor = IM_COL32(90, 130, 230, 255);
     constexpr uint32_t kLumaPlotColor = IM_COL32(160, 160, 160, 255);
 
-    float CountRange(const FCodeHistogram& Histogram, const FCodeHistogram::FCodeRange& Range)
+    int64_t CountRange(const FCodeHistogram& Histogram, const FCodeHistogram::FCodeRange& Range)
     {
         const auto& bins = Histogram.GetBins();
-        return std::accumulate(bins.begin() + Range.First, bins.begin() + Range.Last + 1, 0.0f);
+        return std::accumulate(bins.begin() + Range.First, bins.begin() + Range.Last + 1, int64_t{0});
     }
 }
 
 FHistogramPanel::FHistogramPanel()
-    : bHasData(false)
-    , SampleCount(0)
-    , SampleStep(1)
-    , bOverlay(FUserSettings::GetHistogramOverlayEnabled())
+    : bOverlay(FUserSettings::GetHistogramOverlayEnabled())
     , bLogScale(FUserSettings::GetHistogramLogScaleEnabled())
 {
 }
@@ -57,90 +51,11 @@ void FHistogramPanel::ResetPreferences()
 }
 
 void FHistogramPanel::Rebuild(
-    const FImageData* ImageData,
+    std::shared_ptr<const FImageData> ImageData,
     const FDisplaySettings& Display,
     EBayerPattern BayerPattern)
 {
-    const int32_t previousBitDepth = Red.GetBitDepth();
-    Red.Clear();
-    Green.Clear();
-    Blue.Clear();
-    Luma.Clear();
-    bHasData = false;
-    SampleCount = 0;
-    SampleStep = 1;
-
-    if (!ImageData || !ImageData->IsValid())
-    {
-        return;
-    }
-
-    // 使用加载后数据的有效位深：P010 是 10 位，解包 RAW 也不能按 16 位容器统计。
-    // WIC / DNG 已转为 RGBA8 的图像则应按当前内存中的 8 位码值统计。
-    const int32_t bitDepth = ImageData->GetSourceBitDepth();
-    if (!Red.Reset(bitDepth))
-    {
-        LOGW(kHistogramLogTag, "Unsupported histogram bit depth: %d", bitDepth);
-        return;
-    }
-    Green.Reset(bitDepth);
-    Blue.Reset(bitDepth);
-    Luma.Reset(bitDepth);
-
-    const int32_t width = ImageData->GetWidth();
-    const int32_t height = ImageData->GetHeight();
-    const int64_t pixelCount = static_cast<int64_t>(width) * height;
-    if (pixelCount > kTargetSampleCount)
-    {
-        SampleStep = std::max(1, static_cast<int32_t>(
-            std::sqrt(static_cast<double>(pixelCount) / kTargetSampleCount)));
-    }
-
-    // YUV 亮度使用所选矩阵的系数，从 R'G'B' 恢复对应的 Y'。
-    // Bayer 不参与色彩解释，固定使用默认原色系数计算去马赛克码值的亮度代理。
-    const EColorModel colorModel = FImageFormatDesc::Get(ImageData->GetFormat()).ColorModel;
-    float lumaCoefficients[3];
-    if (colorModel == EColorModel::YUV)
-    {
-        FColorTransform::GetLumaCoefficients(Display.ColorSpace, lumaCoefficients[0], lumaCoefficients[2]);
-        lumaCoefficients[1] = 1.0f - lumaCoefficients[0] - lumaCoefficients[2];
-    }
-    else
-    {
-        FColorTransform::GetPrimariesLumaCoef(
-            colorModel == EColorModel::Bayer ? EColorPrimaries::BT709 : Display.Primaries,
-            lumaCoefficients);
-    }
-
-    // 复用采样上下文；SourceRgb 在 EOTF、曝光、色调映射及显示裁剪前取得。
-    const FImageSampler::FSampleContext context =
-        FImageSampler::MakeContext(*ImageData, Display, BayerPattern);
-    FPixelSample sample;
-    for (int32_t y = 0; y < height; y += SampleStep)
-    {
-        for (int32_t x = 0; x < width; x += SampleStep)
-        {
-            if (!FImageSampler::SamplePixel(*ImageData, x, y, context, sample))
-            {
-                continue;
-            }
-
-            Red.Add(sample.SourceRgb[0]);
-            Green.Add(sample.SourceRgb[1]);
-            Blue.Add(sample.SourceRgb[2]);
-            Luma.Add(lumaCoefficients[0] * sample.SourceRgb[0]
-                + lumaCoefficients[1] * sample.SourceRgb[1]
-                + lumaCoefficients[2] * sample.SourceRgb[2]);
-            ++SampleCount;
-        }
-    }
-
-    bHasData = SampleCount > 0;
-    if (previousBitDepth != bitDepth)
-    {
-        LOGD(kHistogramLogTag, "Source RGB histogram: bitDepth=%d maxCode=%d samples=%lld",
-             bitDepth, Red.GetMaxCode(), static_cast<long long>(SampleCount));
-    }
+    Task.SetInput(FSourceHistogramInput(std::move(ImageData), Display, BayerPattern));
 }
 
 FHistogramPanel::FPlotBins FHistogramPanel::BuildDisplayBins(
@@ -162,7 +77,7 @@ void FHistogramPanel::RenderAxis() const
 {
     char maximumLabel[kAxisLabelCapacity];
     std::snprintf(maximumLabel, sizeof(maximumLabel),
-                  FLocalization::Text(EUiText::HistogramAxisCode), Red.GetMaxCode());
+                  FLocalization::Text(EUiText::HistogramAxisCode), Task.GetResult().Red.GetMaxCode());
     const float startX = ImGui::GetCursorPosX();
     const float rightX = startX + ImGui::GetContentRegionAvail().x
         - ImGui::CalcTextSize(maximumLabel).x;
@@ -226,10 +141,11 @@ void FHistogramPanel::RenderPlot(const char* Id, const FCodeHistogram* Channel, 
         return;
     }
 
+    const auto& histogram = Task.GetResult();
     const int32_t plotCount = std::clamp(static_cast<int32_t>(graphWidth), 1,
-                                         static_cast<int32_t>(Red.GetBins().size()));
+                                         static_cast<int32_t>(histogram.Red.GetBins().size()));
     const FCodeHistogram* channels[kHistogramChannelCount] = {
-        Channel ? Channel : &Luma, &Red, &Green, &Blue
+        Channel ? Channel : &histogram.Luma, &histogram.Red, &histogram.Green, &histogram.Blue
     };
     const uint32_t colors[kHistogramChannelCount] = {
         Channel ? Color : kLumaPlotColor, kRedPlotColor, kGreenPlotColor, kBluePlotColor
@@ -304,7 +220,7 @@ void FHistogramPanel::RenderPlot(const char* Id, const FCodeHistogram* Channel, 
 
     if (bHoveringGraph)
     {
-        const auto range = Red.GetCodeRange(hoveredBin, plotCount);
+        const auto range = histogram.Red.GetCodeRange(hoveredBin, plotCount);
         ImGui::BeginTooltip();
         if (range.First == range.Last)
         {
@@ -317,7 +233,7 @@ void FHistogramPanel::RenderPlot(const char* Id, const FCodeHistogram* Channel, 
         ImGui::Separator();
         for (int32_t channel = 0; channel < channelCount; ++channel)
         {
-            const float count = CountRange(*channels[channel], range);
+            const auto count = static_cast<long long>(CountRange(*channels[channel], range));
             if (Channel)
             {
                 ImGui::Text(FLocalization::Text(EUiText::HistogramCount), count);
@@ -339,14 +255,24 @@ void FHistogramPanel::Render()
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
     const bool bVisible = ImGui::Begin(FLocalization::WindowTitle(EUiText::Histogram));
     ImGui::PopStyleColor();
+    Task.Poll(bVisible);
     if (!bVisible)
     {
         ImGui::End();
         return;
     }
-    if (!bHasData)
+    const auto& histogram = Task.GetResult();
+    if (Task.HasFailed())
     {
-        ImGui::TextUnformatted(FLocalization::Text(EUiText::NoImageData));
+        ImGui::TextWrapped("%s", FLocalization::Text(EUiText::HistogramFailed));
+    }
+    if (histogram.SampleCount == 0)
+    {
+        if (!Task.HasFailed())
+        {
+            ImGui::TextUnformatted(FLocalization::Text(Task.HasImage()
+                ? EUiText::HistogramComputing : EUiText::NoImageData));
+        }
         ImGui::End();
         return;
     }
@@ -367,7 +293,7 @@ void FHistogramPanel::Render()
 
     ImGui::PushTextWrapPos();
     ImGui::TextDisabled(FLocalization::Text(EUiText::HistogramSourceCodes),
-                        Red.GetBitDepth(), Red.GetMaxCode());
+                        histogram.Red.GetBitDepth(), histogram.Red.GetMaxCode());
     ImGui::PopTextWrapPos();
     if (ImGui::IsItemHovered())
     {
@@ -377,40 +303,48 @@ void FHistogramPanel::Render()
         ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
     }
-    if (SampleStep > 1)
+    ImGui::PushTextWrapPos();
+    if (histogram.IsPreview())
     {
         ImGui::TextDisabled(FLocalization::Text(EUiText::HistogramSampleCount),
-                            static_cast<long long>(SampleCount), SampleStep, SampleStep);
+                            static_cast<long long>(histogram.SampleCount),
+                            kPercentageScale * static_cast<double>(histogram.SampleCount)
+                                / static_cast<double>(histogram.PixelCount));
+        if (!Task.HasFailed())
+        {
+            ImGui::TextDisabled("%s", FLocalization::Text(EUiText::HistogramComputing));
+        }
     }
     else
     {
         ImGui::TextDisabled(FLocalization::Text(EUiText::HistogramFullCount),
-                            static_cast<long long>(SampleCount));
+                            static_cast<long long>(histogram.SampleCount));
     }
+    ImGui::PopTextWrapPos();
     ImGui::Separator();
 
     if (bOverlay)
     {
         RenderPlot("##OverlayHistogram");
-        RenderRangeCounts(Luma, FLocalization::Text(EUiText::Luma));
-        RenderRangeCounts(Red, FLocalization::Text(EUiText::HistogramRed));
-        RenderRangeCounts(Green, FLocalization::Text(EUiText::HistogramGreen));
-        RenderRangeCounts(Blue, FLocalization::Text(EUiText::HistogramBlue));
+        RenderRangeCounts(histogram.Luma, FLocalization::Text(EUiText::Luma));
+        RenderRangeCounts(histogram.Red, FLocalization::Text(EUiText::HistogramRed));
+        RenderRangeCounts(histogram.Green, FLocalization::Text(EUiText::HistogramGreen));
+        RenderRangeCounts(histogram.Blue, FLocalization::Text(EUiText::HistogramBlue));
     }
     else
     {
         ImGui::TextUnformatted(FLocalization::Text(EUiText::Luma));
-        RenderPlot("##Luma", &Luma, kLumaPlotColor);
-        RenderRangeCounts(Luma, FLocalization::Text(EUiText::Luma));
+        RenderPlot("##Luma", &histogram.Luma, kLumaPlotColor);
+        RenderRangeCounts(histogram.Luma, FLocalization::Text(EUiText::Luma));
         ImGui::TextUnformatted(FLocalization::Text(EUiText::HistogramRed));
-        RenderPlot("##R", &Red, kRedPlotColor);
-        RenderRangeCounts(Red, FLocalization::Text(EUiText::HistogramRed));
+        RenderPlot("##R", &histogram.Red, kRedPlotColor);
+        RenderRangeCounts(histogram.Red, FLocalization::Text(EUiText::HistogramRed));
         ImGui::TextUnformatted(FLocalization::Text(EUiText::HistogramGreen));
-        RenderPlot("##G", &Green, kGreenPlotColor);
-        RenderRangeCounts(Green, FLocalization::Text(EUiText::HistogramGreen));
+        RenderPlot("##G", &histogram.Green, kGreenPlotColor);
+        RenderRangeCounts(histogram.Green, FLocalization::Text(EUiText::HistogramGreen));
         ImGui::TextUnformatted(FLocalization::Text(EUiText::HistogramBlue));
-        RenderPlot("##B", &Blue, kBluePlotColor);
-        RenderRangeCounts(Blue, FLocalization::Text(EUiText::HistogramBlue));
+        RenderPlot("##B", &histogram.Blue, kBluePlotColor);
+        RenderRangeCounts(histogram.Blue, FLocalization::Text(EUiText::HistogramBlue));
     }
     ImGui::End();
 }

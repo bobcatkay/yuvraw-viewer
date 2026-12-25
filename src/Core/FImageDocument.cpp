@@ -40,10 +40,7 @@ namespace
     }
 }
 
-FImageDocument::FImageDocument()
-    : FileSize(0)
-{
-}
+FImageDocument::FImageDocument() = default;
 
 FImageDocument::~FImageDocument()
 {
@@ -62,6 +59,7 @@ bool FImageDocument::Open(const std::string& InFilePath)
     request.Target = EImageLoadTarget::Main;
     request.FilePath = InFilePath;
     request.Attempts.push_back(MakeAutomaticAttempt("document automatic"));
+    request.TextureLoadOptions = FUserSettings::GetTextureLoadOptions();
 
     FImageLoadResult result =
         FAsyncImageLoader::DecodeOnCallingThread(std::move(request));
@@ -87,6 +85,7 @@ bool FImageDocument::OpenWithParams(const std::string& InFilePath, const FImageL
     request.FilePath = InFilePath;
     request.Attempts.push_back(
         MakeExplicitAttempt(InParams, "document explicit"));
+    request.TextureLoadOptions = FUserSettings::GetTextureLoadOptions();
 
     FImageLoadResult result =
         FAsyncImageLoader::DecodeOnCallingThread(std::move(request));
@@ -101,22 +100,29 @@ bool FImageDocument::OpenWithParams(const std::string& InFilePath, const FImageL
 
 bool FImageDocument::Reload()
 {
-    if (FilePath.empty())
+    const auto& source = GetEditSource();
+    if (source.FilePath.empty())
     {
         return false;
     }
 
-    return OpenWithParams(FilePath, Params);
+    return OpenWithParams(source.FilePath, source.Params);
 }
 
-bool FImageDocument::CommitLoadResult(FImageLoadResult&& Result)
+bool FImageDocument::CommitLoadResult(FImageLoadResult&& Result, const FDisplaySettings* Settings)
 {
-    const bool bKeepRaw = Result.bPreserveRawSettings ||
-        (FilePath == Result.FilePath && Display.Raw.bConfigured);
-    FilePath = std::move(Result.FilePath);
-    Params = Result.Params;
-    FileSize = Result.FileSize;
-    LastError = std::move(Result.LastError);
+    FImageSource next;
+    next.FilePath = std::move(Result.FilePath);
+    next.Params = Result.Params;
+    next.FileSize = Result.FileSize;
+    if (Settings)
+    {
+        next.Display = *Settings;
+    }
+    else if (GetEditSource().FilePath == next.FilePath)
+    {
+        next.Display = GetEditSource().Display;
+    }
 
     const bool bPrepared =
         Result.HasDecodedImage() &&
@@ -125,19 +131,19 @@ bool FImageDocument::CommitLoadResult(FImageLoadResult&& Result)
 
     if (bPrepared)
     {
-        if (!bKeepRaw)
-        {
-            // 新文件只使用自己的 TXT，缺失时退回恒等预览，不能继承上一帧的白平衡。
-            Display.Raw = Result.RawDisplay.value_or(FRawDisplaySettings{});
-        }
+        next.Display = Result.ResolveDisplay(next.Display);
         // CPU 与 GPU 两份资源在主线程同一临界点替换；渲染回调在本帧稍后看到的
         // 要么全是旧资源，要么全是新资源，不会出现路径/像素/纹理跨代混搭。
         ImageData = std::move(Result.ImageData);
         TextureData = std::move(Result.TextureData);
+        Source = std::move(next);
+        FailedLoad.reset();
         LastError.clear();
     }
     else
     {
+        FailedLoad = std::move(next);
+        LastError = std::move(Result.LastError);
         if (LastError.empty())
         {
             LastError = FLocalization::Text(EUiText::TextureCreationFailed);
@@ -163,14 +169,15 @@ void FImageDocument::SetImageData(std::unique_ptr<FImageData> InImageData, const
     }
 
     // 计算产物没有源文件，用标签占位；Reload() 对它没有意义
-    FilePath = InLabel;
-    FileSize = 0;
+    Source = {};
+    Source.FilePath = InLabel;
+    FailedLoad.reset();
     LastError.clear();
 
-    Params.SetDetectedFormat(InImageData->GetFormat());
-    Params.Width = InImageData->GetWidth();
-    Params.Height = InImageData->GetHeight();
-    Params.Stride = 0;
+    Source.Params.SetDetectedFormat(InImageData->GetFormat());
+    Source.Params.Width = InImageData->GetWidth();
+    Source.Params.Height = InImageData->GetHeight();
+    Source.Params.Stride = 0;
 
     ImageData = std::move(InImageData);
 
@@ -195,38 +202,36 @@ void FImageDocument::Clear()
         TextureData.reset();
     }
 
-    FilePath.clear();
-    FileSize = 0;
+    Source = {};
+    FailedLoad.reset();
     LastError.clear();
 }
 
-void FImageDocument::TakeContentFrom(FImageDocument& Source)
+void FImageDocument::TakeContentFrom(FImageDocument& Other)
 {
-    if (this == &Source)
+    if (this == &Other)
     {
         return;
     }
 
     Clear();
-    FilePath = std::move(Source.FilePath);
-    Params = Source.Params;
-    Display = Source.Display;
-    ImageData = std::move(Source.ImageData);
-    TextureData = std::move(Source.TextureData);
-    FileSize = Source.FileSize;
-    LastError = std::move(Source.LastError);
-    Source.Clear();
+    Source = std::move(Other.Source);
+    FailedLoad = std::move(Other.FailedLoad);
+    ImageData = std::move(Other.ImageData);
+    TextureData = std::move(Other.TextureData);
+    LastError = std::move(Other.LastError);
+    Other.Clear();
 
     // 只转移内容，保留槽位对象及回调，避免面板借用指针与异步加载目标错位。
     LOGD("TakeDocumentContent", "%s", "Transferred image content between document slots");
 }
 
-bool FImageDocument::IsSelfDescribing() const
+bool FImageSource::IsSelfDescribing() const
 {
     return !FilePath.empty() && FImageLoaderFactory::IsSelfDescribingFile(FilePath);
 }
 
-uint64_t FImageDocument::GetImageSize() const
+uint64_t FImageSource::GetImageSize() const
 {
     if (IsSelfDescribing() || !Params.IsValid())
     {
@@ -240,6 +245,7 @@ bool FImageDocument::SetParams(const FImageLoadParams& InParams)
 {
     FImageLoadParams normalized = InParams;
     normalized.ConstrainStorageLayout();
+    const FImageLoadParams& Params = GetEditSource().Params;
 
     const bool bChanged =
         normalized.Format != Params.Format ||
@@ -251,19 +257,22 @@ bool FImageDocument::SetParams(const FImageLoadParams& InParams)
         normalized.ByteOrder != Params.ByteOrder ||
         normalized.SampleAlignment != Params.SampleAlignment;
 
-    Params = normalized;
-
-    if (!bChanged || FilePath.empty())
+    if (GetEditSource().FilePath.empty())
+    {
+        Source.Params = normalized;
+        return false;
+    }
+    if (!bChanged)
     {
         return false;
     }
 
-    return Reload();
+    return OpenWithParams(GetEditSource().FilePath, normalized);
 }
 
 bool FImageDocument::IsValid() const
 {
-    return ImageData && ImageData->IsValid() && TextureData && TextureData->IsValid();
+    return !FailedLoad && ImageData && ImageData->IsValid() && TextureData && TextureData->IsValid();
 }
 
 bool FImageDocument::UpdateTexture()

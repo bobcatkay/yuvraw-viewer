@@ -133,6 +133,12 @@ struct FDisplaySettings
     /// HDR -> SDR 的色调映射算子
     EToneMapOperator ToneMap = EToneMapOperator::Clip;
 
+    /// SDR 输入即使因曝光或原色转换进入线性管线，也只裁剪，保留其他输入的映射偏好。
+    EToneMapOperator GetSdrOutputToneMap() const
+    {
+        return Transfer == EColorTransfer::SDR ? EToneMapOperator::Clip : ToneMap;
+    }
+
     /// Reinhard 算子里被映射到 1.0 的输入值（相对参考白的倍数）
     float ToneMapWhite = 4.0f;
 

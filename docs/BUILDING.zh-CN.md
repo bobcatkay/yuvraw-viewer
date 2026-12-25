@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/Generate-PublicFixture
 
 CPU 测试覆盖格式几何、参数解析、加载边界、色彩参考、采样、设置/缓存、异步邮箱、WebP 和导出；以运行脚本列出的套件为准。公共 DNG 来自原创生成器。合成样例默认输出 `artifacts/public-fixtures/`，参数及预期画面见 [PUBLIC_FIXTURES.md](PUBLIC_FIXTURES.zh-CN.md)。不需要从项目维护者取得私有原图。
 
-GPU 脚本会构建 Debug，然后验证隐藏共享 Context 上传、所有已登记格式、SDR 色彩与 fp16 HDR 数值。需要实际可用的 OpenGL 3.3 驱动；缺少环境须记为未验证，不能用 CPU 通过代替。显示器实际 HDR、主副屏切换和 DPI 仍需手动验收。
+GPU 脚本会构建 Debug，验证共享 Context 上传、所有已登记格式、SDR 色彩与 fp16 HDR 数值。随后在隐藏窗口中使用临时用户设置运行 `TestDocumentWorkflow`，覆盖加载失败与重试、对比状态、RAW 导出一致性和批量路径冲突。运行脚本需要可用的 OpenGL 3.3 驱动。显示器实际 HDR、主副屏切换和 DPI 仍需手动验收。
 
 WIC 可选 codec 的测试须分别记录通过、失败与因未安装而跳过。WebP 编码逻辑可以单独验证，但使用系统解码器的往返测试取决于该 codec。不要为让测试通过而修改数学真值或放宽容差。
 
@@ -73,7 +73,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/run_tests.ps1 `
 | `--range` | limited、full |
 | `--primaries` | bt709、bt2020、p3、bt601-525、bt601-625 |
 | `--transfer` | sdr、bt1886、pq、hlg、linear |
-| `--tonemap` | clip、reinhard、aces |
+| `--tonemap` | SDR 输出可选 clip、reinhard、aces。输入为 `--transfer sdr` 时，预览和导出固定使用 clip。 |
 | `--refwhite` | 参考白亮度，单位 nit |
 | `--exposure` | 曝光档数 |
 | `--out-of-range` | 开启超范围高亮 |

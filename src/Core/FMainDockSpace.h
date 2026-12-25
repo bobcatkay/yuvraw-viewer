@@ -57,7 +57,7 @@ public:
     void OpenPathWithParams(const std::string& Path, const FImageLoadParams& Params);
 
     /**
-     * 加载对比图并恢复用户记忆的单图切换或平铺模式。对比图沿用主图当前的加载参数。
+     * 主图为空时将第一张图片作为主图打开。已有主图时添加对比图并恢复记忆的模式。
      * @return 路径有效且加载请求已受理；真正结果会在后续帧提交
      */
     bool OpenComparePath(const std::string& Path);
@@ -93,6 +93,8 @@ public:
     bool WantsToClose() const { return bWantsToClose; }
 
 private:
+    friend struct FDocumentWorkflowTest;
+
     enum class ECompareOpenMode
     {
         InheritMainParameters,
@@ -112,6 +114,17 @@ private:
      * 替换主图，并在加载成功后切换到指定查看目标。
      */
     void OpenMainPath(const std::string& Path, EViewTarget SuccessViewTarget);
+
+    struct FFileLoadPlan
+    {
+        FImageLoadRequest Request;
+        std::vector<FImageConfiguration> Configurations;
+        bool bCacheHit = false;
+    };
+
+    /// 打开和右键导出共用同一组候选，逐个保留加载参数和对应的显示配置。
+    FFileLoadPlan BuildFileLoadPlan(const std::string& Path);
+    FFileLoadPlan BuildExportLoadPlan(const std::string& Path, const FExportRequest& Request);
 
     /**
      * 打开新主图且当前没有对比图时，请求把右侧标签切回属性面板。
@@ -231,21 +244,20 @@ private:
         FExportSettings Settings;
         std::vector<std::string> SourcePaths;
 
-        /// true 时直接用 LoadedImage（菜单"导出..."），false 时逐个读盘（批量导出）
-        bool bUseLoadedImage = false;
-
-        /// 指向文档里的像素，不拷贝：导出期间整个界面置灰，这块内存不会被换掉
-        const FImageData* LoadedImage = nullptr;
-
+        std::shared_ptr<const FImageData> LoadedImage;
         EBayerPattern BayerPattern = kDefaultBayerPattern;
-
-        /// 批量导出逐个读盘时的基准参数
-        FImageLoadParams BaseParams;
+        std::vector<FFileLoadPlan> FilePlans;
+        bool bUseMainSettings = false;
+        bool bOverrideMatrix = false;
+        bool bOverrideRange = false;
     };
 
-    /**
-     * 发起一次导出。真正的活交给后台线程，这里只组装快照并启动任务。
-     */
+    // 预览和导出共用快照及解码规则。预览只需要首个文件。
+    std::shared_ptr<FExportJob> BuildExportJob(
+        const FExportSettings& Settings, const FExportRequest& Request, bool bPreview);
+    static std::shared_ptr<const FImageData> ResolveExportSource(
+        const FExportJob& Job, size_t Index, FExportSettings& Settings, EBayerPattern& Pattern);
+
     void PerformExport(const FExportSettings& Settings, const FExportRequest& Request);
     bool PrepareExportPreview(const FExportSettings& Settings, const FExportRequest& Request);
 
@@ -257,15 +269,6 @@ private:
      * @param OnProgress 每导完一个文件回调一次，参数是已完成的个数
      */
     static FExportResult RunExportJob(const FExportJob& Job, const std::function<void(int32_t)>& OnProgress);
-
-    /**
-     * 为导出加载一个文件（不建纹理，不改变任何文档状态）
-     *
-     * 批量导出的文件通常没被打开过，参数只能靠猜：先沿用主图的加载参数，
-     * 再让文件名解析出来的分辨率/格式覆盖它 —— 与 FImageDocument::Open 同一套规则。
-     * 自带文件头的格式（PNG/JPEG…）则一律不套用参数，交给按扩展名分发的加载器。
-     */
-    static std::unique_ptr<FImageData> LoadForExport(const std::string& Path, const FImageLoadParams& BaseParams);
 
     /**
      * 导出面板的默认保存目录：源文件所在目录，取不到时退回浏览器当前目录
@@ -281,6 +284,9 @@ private:
      * 计算主图与对比图的差值。同样交给后台线程，收尾（建纹理）回主线程做。
      */
     void ComputeDiff(float Gain);
+
+    /// 增益只影响差值图，原始差值统计与 PSNR 可继续使用。
+    void InvalidateDifference(bool bKeepStats = false);
 
     /**
      * 后台任务运行期间盖在整个界面上的忙碌遮罩
@@ -333,13 +339,6 @@ private:
     bool TryGetCachedConfiguration(
         const std::string& Path,
         FImageConfiguration& OutConfiguration);
-
-    /**
-     * 把缓存配置或默认配置应用到文档槽位。
-     */
-    void ApplyDocumentConfiguration(
-        FImageDocument* Target,
-        const FImageConfiguration* Configuration);
 
     static std::string BuildImageConfigCacheKey(const std::string& Path);
 

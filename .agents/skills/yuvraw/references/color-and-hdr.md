@@ -58,8 +58,11 @@ YCbCr --BuildYuvToRgb--> R'G'B'(非线性)
 而是在直通分支里单独判一次；范围内的像素仍然逐位不变，探针的亮度读数也按裁剪后的值算，
 不受高亮影响。
 
-批量采样（直方图 25 万点、导出整幅图）**一定要先 `FImageSampler::MakeContext()` 再复用**，
-逐点重建矩阵会把只需算一次的事变成实打实的卡顿。
+SDR 输出时，属性面板、导出摘要和 `BuildPipeline()` 统一取 `GetSdrOutputToneMap()`。
+SDR 输入即使因曝光或原色转换进入线性管线，也固定使用 Clip。保留 `ToneMap` 偏好，
+切回非 SDR 传输函数时恢复。GLSL 的 `uToneMap` 来自同一管线快照。
+
+直方图和导出先调用一次 `FImageSampler::MakeContext()`，批量采样时复用，避免逐像素重建矩阵。
 
 Bayer 不走上述 RGB/YUV 输入 EOTF，使用 `FRawColorTransform` 的独立 RAW 显示链路：
 逐 CFA 位置扣黑电平、按白电平归一化 → 双线性去马赛克 → R/G/B 白平衡 → CCM → 可选 sRGB 输出编码。
@@ -153,9 +156,10 @@ BT.709 原色落在 BT.2020 色域**内部**，所以 2020→709 矩阵对角线
 
 ## CPU 统计与取样域
 
-- 直方图与差值都在 CPU 侧算，**只在图像/色彩设置变化时算一次**，不要放进每帧路径。大图靠降采样（`kTargetSampleCount`）控制耗时。
-- 直方图统一取 `FPixelSample::SourceRgb`：YUV 范围还原/矩阵转换之后，EOTF、原色转换、曝光、色调映射与裁剪之前。PQ/HLG 保留非线性编码；Bayer 使用传感器码值域的双线性去马赛克结果。`Rgb` 仍服务于 SDR 预览，探针的 `LinearNits` 不参与码值直方图。
-- `FCodeHistogram.h` 是无 GL/UI 依赖的纯逻辑头文件，按 `GetSourceBitDepth()` 为 `0..2^depth-1` 建立完整桶。P010 是 10 位，可配置 RAW 按有效位深而非容器宽度；RGB10_A2 的 RGB 为 10 位，2 位 alpha 不影响范围；加载器已经输出 RGBA8 时按 8 位统计。
+- `FSourceHistogramInput` 展开源采样上下文，`bSourceOnly` 跳过输出变换。只读取 `SourceRgb`，此时不能用 `Rgb` 或 `LinearNits`。
+- YUV 已完成范围还原和矩阵转换，PQ/HLG 保留编码值。Bayer 使用去马赛克及可选校正后的线性 RGB。曝光、色调映射和输出编码变化不重算，`HasSameSource()` 比较只读像素、亮度系数及相关的 YUV 或 Bayer 参数。
+- 超过 `kPreviewSamples`（25 万点）时先按线性像素序号等长分层，每段用固定种子的随机数取样。面板标明采样比例，后台再遍历全部像素，完成后整组替换预览。固定步长会漏掉周期图案。
+- `FCodeHistogram` 按 `GetSourceBitDepth()` 为每个码值建立 64 位整数桶，避免超过 2²⁴ 点后单精度累加失效。P010 按 10 位、可配置 RAW 按有效位深、RGB10_A2 按 RGB 的 10 位、解码后的 RGBA8 按 8 位统计。
 - 源值先还原并舍入为整数码值，再分别统计正常桶、下溢、上溢和非有限值；越界不能塞入两端。绘图按可见宽度累加区间内的**全部桶**后再取纵轴对数，避免窄面板漏峰；tooltip 显示真实码值区间和原始计数。
 - Luma 是源编码值的亮度代理，不是 nit：YUV 使用所选 YUV 矩阵系数，RGB/灰度使用源原色系数，Bayer 使用默认 BT.709 系数。显示原色、曝光或映射变化不能改变源 RGB 的取样位置。
 

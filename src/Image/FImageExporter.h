@@ -71,7 +71,7 @@ struct FExportSettings
     /// 输出目录。默认取源文件所在目录
     std::string OutputDirectory;
 
-    /// false 时遇到同名文件自动加 _1/_2 后缀，不覆盖已有文件
+    /// 仅允许覆盖批次外的同名文件。输入文件和已分配的输出始终受保护。
     bool bOverwrite = false;
 };
 
@@ -106,10 +106,20 @@ namespace FImageExporter
     /**
      * 拼出输出文件路径：<输出目录>/<源文件主名><扩展名>
      *
-     * bOverwrite 为 false 且同名文件已存在时，依次尝试 _1、_2……
+     * 命中源文件，或 bOverwrite 为 false 且同名文件已存在时，依次尝试 _1、_2……
      * 候选名称耗尽或路径检查失败时返回空字符串；Export 会将其报告为失败。
      */
     std::string MakeOutputPath(const FExportSettings& Settings, const std::string& SourcePath);
+
+    /**
+     * 写入前为整批源文件分配互不冲突的目标路径，顺序与 SourcePaths 一致。
+     * 每个输入和已分配的输出都不可被覆盖；失败时 OutPaths 为空。
+     */
+    bool PlanOutputPaths(
+        const FExportSettings& Settings,
+        const std::vector<std::string>& SourcePaths,
+        std::vector<std::string>& OutPaths,
+        std::string& OutError);
 
     /**
      * 导出一幅图像

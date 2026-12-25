@@ -145,6 +145,12 @@ $suites = @(
         Name    = "TestCodeHistogram"
         Sources = @(
             (Join-Path $PSScriptRoot "TestCodeHistogram.cpp")
+            (Join-Path $srcDir "Image\FSourceHistogram.cpp")
+            (Join-Path $srcDir "Image\FImageSampler.cpp")
+            (Join-Path $srcDir "Image\FImageData.cpp")
+            (Join-Path $srcDir "Image\FImageFormatDesc.cpp")
+            (Join-Path $srcDir "Core\FLogger.cpp")
+            (Join-Path $srcDir "Util.cpp")
         )
         Libs    = ""
     },
@@ -152,9 +158,12 @@ $suites = @(
         Name    = "TestImageSampler"
         Sources = @(
             (Join-Path $PSScriptRoot "TestImageSampler.cpp")
+            (Join-Path $srcDir "Image\FImageCompare.cpp")
             (Join-Path $srcDir "Image\FImageSampler.cpp")
             (Join-Path $srcDir "Image\FImageData.cpp")
             (Join-Path $srcDir "Image\FImageFormatDesc.cpp")
+            (Join-Path $srcDir "Core\FLogger.cpp")
+            (Join-Path $srcDir "Util.cpp")
         )
         Libs    = ""
     },

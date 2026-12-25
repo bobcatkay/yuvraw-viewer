@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -115,6 +116,133 @@ static std::string UnicodeTempDirectory()
     std::filesystem::create_directories(directory, ec);
 
     return directory.u8string();
+}
+
+static void TestBatchOutputPaths(const FImageData& Source)
+{
+    namespace fs = std::filesystem;
+    const auto directory = fs::u8path(TempDirectory()) /
+        (L"batch-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(directory))
+    {
+        Check("Create isolated batch directory", false);
+        return;
+    }
+
+    const auto bmp = directory / "frame.bmp";
+    const auto jpg = directory / "FRAME.jpg";
+    const auto png = directory / "frame.png";
+    const auto existing = directory / "frame_1.png";
+    std::ofstream(bmp) << "bmp";
+    std::ofstream(jpg) << "jpg";
+
+    FExportSettings settings;
+    settings.OutputDirectory = (directory / ".").u8string();
+    settings.bOverwrite = true;
+
+    auto run = [&](const std::vector<std::string>& inputs) {
+        std::vector<std::string> outputs;
+        std::string error;
+        if (!FImageExporter::PlanOutputPaths(settings, inputs, outputs, error) ||
+            outputs.size() != inputs.size())
+        {
+            return false;
+        }
+
+        // 每次实际落盘前检查目标仍不存在，重复目标和指向源的别名都会在此失败。
+        for (const auto& path : outputs)
+        {
+            if (fs::exists(fs::u8path(path)) ||
+                !FImageExporter::Export(Source, EBayerPattern::RGGB, settings, path, error))
+            {
+                return false;
+            }
+        }
+        for (const auto& path : outputs)
+        {
+            if (!fs::remove(fs::u8path(path)))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    Check("Batch: duplicate stems and case aliases", run({ bmp.u8string(), jpg.u8string() }));
+    std::ofstream(png) << "png";
+    std::ofstream(existing) << "previous";
+    Check("Batch: protect later input and numbered files", run({ bmp.u8string(), png.u8string() }));
+    Check("Batch: protect earlier input and numbered files", run({ png.u8string(), jpg.u8string() }));
+    settings.bOverwrite = false;
+    Check("Batch: reserve new names without overwrite", run({ bmp.u8string(), jpg.u8string() }));
+
+    settings.bOverwrite = true;
+    std::string error;
+    std::vector<std::string> outputs;
+    Check("Batch: abort preflight on invalid input",
+          !FImageExporter::PlanOutputPaths(settings, { bmp.u8string(), "" }, outputs, error)
+          && outputs.empty() && !error.empty());
+    fs::remove(png);
+    std::error_code ec;
+    fs::create_hard_link(bmp, png, ec);
+    if (!ec)
+    {
+        Check("Batch: input protected through hard link", run({ bmp.u8string() }));
+        fs::remove(png);
+    }
+    else
+    {
+        std::printf("Hard link test SKIP: %s\n", ec.message().c_str());
+    }
+    fs::remove(existing);
+    fs::remove(bmp);
+    fs::remove(jpg);
+    fs::remove(directory, ec);
+}
+
+static void TestAreaDownsampling()
+{
+    constexpr int32_t kRgbChannels = 3;
+    constexpr int32_t kLargeSide = 8192;
+    constexpr int32_t kOddSide = 3;
+    constexpr uint8_t kWhite = 255;
+    constexpr uint8_t kThird = kWhite / kOddSide;
+    constexpr uint8_t kNinth = (kWhite + kOddSide * kOddSide / 2) / (kOddSide * kOddSide);
+    FExportSettings settings;
+    settings.ResizeMode = EExportResizeMode::Width;
+    settings.OutputDirectory = TempDirectory();
+    const auto path = FImageExporter::MakeOutputPath(settings, "area-" + std::to_string(GetCurrentProcessId()) + ".rgb");
+
+    auto verify = [&](int32_t width, int32_t height, int32_t targetWidth, int32_t targetHeight,
+                      bool centerOnly, uint8_t expected) {
+        FImageData image;
+        image.SetFormat(EImageFormat::RGB8);
+        image.SetSize(width, height);
+        const size_t pixels = static_cast<size_t>(width) * height;
+        image.AllocatePixelData(pixels * kRgbChannels);
+        std::fill_n(image.GetPixelData(), pixels * kRgbChannels, centerOnly ? 0 : kWhite);
+        if (centerOnly)
+        {
+            std::fill_n(image.GetPixelData() + (pixels / 2) * kRgbChannels, kRgbChannels, kWhite);
+        }
+
+        settings.TargetWidth = targetWidth;
+        int32_t w = 0;
+        int32_t h = 0;
+        std::string error;
+        std::vector<uint8_t> decoded;
+        const bool ok = FImageExporter::Export(image, EBayerPattern::RGGB, settings, path, error)
+            && DecodeWithWic(path, w, h, decoded)
+            && w == targetWidth && h == targetHeight
+            && decoded == std::vector<uint8_t>(static_cast<size_t>(w) * h * kRgbChannels, expected);
+        std::filesystem::remove(std::filesystem::u8path(path));
+        return ok;
+    };
+
+    Check("Area: large solid white to 1 pixel", verify(kLargeSide, kLargeSide, 1, 1, false, kWhite));
+    Check("Area: [0,255,0] to [85,85]", verify(kOddSide, 1, 2, 1, true, kThird));
+    Check("Area: fractional edges on both axes", verify(kOddSide, kOddSide, 2, 2, true, kNinth));
+    Check("Area: solid white at fractional ratio", verify(kOddSide, kOddSide, 2, 2, false, kWhite));
 }
 
 static void TestUnicodeWicPath(const FImageData& Source)
@@ -508,6 +636,7 @@ int wmain(int ArgumentCount, wchar_t* Arguments[])
     RoundTrip("JPEG 原始尺寸", *source, EExportFormat::JPEG, EExportResizeMode::Original, 100.0f, 0, 64, 32, false);
 
     std::printf("\n=== 等比例缩放 ===\n");
+    TestAreaDownsampling();
 
     RoundTrip("PNG 缩小到 50%",   *source, EExportFormat::PNG,  EExportResizeMode::Percent, 50.0f,  0, 32, 16, true);
     RoundTrip("PNG 放大到 200%",  *source, EExportFormat::PNG,  EExportResizeMode::Percent, 200.0f, 0, 128, 64, true);
@@ -526,6 +655,7 @@ int wmain(int ArgumentCount, wchar_t* Arguments[])
     }
 
     std::printf("\n=== 输出路径 ===\n");
+    TestBatchOutputPaths(*source);
 
     {
         FExportSettings settings;

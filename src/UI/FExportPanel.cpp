@@ -221,6 +221,14 @@ void FExportPanel::SetPreview(const FExportPreview& Preview)
     SourceFormat = Preview.SourceFormat;
     SourceWidth = Preview.SourceWidth;
     SourceHeight = Preview.SourceHeight;
+    // 实际解码可能回退到别的配置，弹窗也应显示最终生效的参数和尺寸。
+    Settings.Display = Preview.Display;
+    if (Settings.TargetWidth <= 0)
+    {
+        Settings.TargetWidth = (Settings.Rotation == EExportRotation::Clockwise90
+            || Settings.Rotation == EExportRotation::CounterClockwise90)
+            ? SourceHeight : SourceWidth;
+    }
     PreviewTexture = std::make_unique<FTexture>();
     // Poll 在主 Context 上交接；保留调用方的纹理绑定。
     GLint previousTexture = 0;
@@ -273,6 +281,8 @@ void FExportPanel::Open(
     PreviewTexture.reset();
     bRequestPreview = true;
     bPreviewLoading = true;
+    // 覆盖授权只适用于当前请求，不能带到下一组文件。
+    Settings.bOverwrite = false;
 
     Result = FExportResult();
 
@@ -457,9 +467,28 @@ void FExportPanel::RenderFormatSection()
 void FExportPanel::RenderColorMatrixSection()
 {
     // 源不是 YUV 时矩阵不参与任何计算，置灰而不是隐藏 —— 让用户看得见“这项不适用”。
-    const bool bEnabled = FImageExporter::NeedsColorMatrix(SourceFormat, Settings.Format);
-
     RenderSectionHeading(FLocalization::Text(EUiText::Color));
+    if (Request.SourcePaths.size() > 1)
+    {
+        if (Request.MainParams)
+        {
+            if (ImGui::Checkbox(FLocalization::Text(EUiText::ExportUseMainSettings), &Request.bUseMainSettings))
+            {
+                Settings.Display = Request.MainDisplay;
+                Request.bOverrideMatrix = false;
+                Request.bOverrideRange = false;
+                bRequestPreview = true;
+            }
+        }
+        ImGui::TextWrapped("%s", FLocalization::Text(Request.bUseMainSettings
+            ? EUiText::ExportMainSettingsHelp : EUiText::ExportIndividualSettings));
+        if (!Request.bUseMainSettings)
+        {
+            return;
+        }
+    }
+    const auto format = Request.bUseMainSettings ? Request.MainParams->Format : SourceFormat;
+    const bool bEnabled = FImageExporter::NeedsColorMatrix(format, Settings.Format);
     ImGui::BeginDisabled(!bEnabled);
 
     if (BeginFormTable("##ExportColorTable"))
@@ -478,6 +507,7 @@ void FExportPanel::RenderColorMatrixSection()
         {
             Settings.Display.ColorSpace = static_cast<EColorSpace>(colorSpaceIndex);
             bRequestPreview = true;
+            Request.bOverrideMatrix = true;
         }
 
         ImGui::TableNextRow();
@@ -494,6 +524,7 @@ void FExportPanel::RenderColorMatrixSection()
         {
             Settings.Display.ColorRange = static_cast<EColorRange>(colorRangeIndex);
             bRequestPreview = true;
+            Request.bOverrideRange = true;
         }
 
         ImGui::EndTable();
@@ -525,7 +556,7 @@ void FExportPanel::RenderColorMatrixSection()
             FLocalization::Text(EUiText::ExportColorSummary),
             kPrimariesShort[static_cast<int32_t>(Settings.Display.Primaries)],
             kTransferShort[static_cast<int32_t>(Settings.Display.Transfer)],
-            kToneMapShort[static_cast<int32_t>(Settings.Display.ToneMap)]);
+            kToneMapShort[static_cast<int32_t>(Settings.Display.GetSdrOutputToneMap())]);
     }
 }
 

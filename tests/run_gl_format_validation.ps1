@@ -112,7 +112,7 @@ $compileCommand =
     "cl /nologo /std:c++17 /EHsc /MDd /utf-8 " +
     "/I `"$srcDir`" /I `"$gladInclude`" /I `"$glfwInclude`" " +
     "/Fe:`"$exePath`" /Fo:`"$outDir\\`" $quotedSources " +
-    "/link /LIBPATH:`"$libraryDirectory`" " +
+    "/link /DEBUG /LIBPATH:`"$libraryDirectory`" " +
     "Glad.lib GLFW.lib opengl32.lib user32.lib gdi32.lib shell32.lib"
 
 cmd /c $compileCommand |
@@ -129,3 +129,27 @@ $testExitCode = $LASTEXITCODE
 if ($testExitCode -ne 0) {
     throw "OpenGL format validation failed with exit code $testExitCode"
 }
+
+# Reuse the freshly built Debug objects so the workflow test exercises the real UI callbacks.
+$workflowExe = Join-Path $outDir "TestDocumentWorkflow.exe"
+$workflowSource = Join-Path $PSScriptRoot "TestDocumentWorkflow.cpp"
+$imguiInclude = Join-Path $repoRoot "libs\ImGui"
+$dependencyLibs = Join-Path $repoRoot "vcpkg_installed\x64-windows-static-md\debug\lib"
+$objectDirectory = Join-Path $repoRoot "intermediate\Debug\x64"
+$project = [xml](Get-Content -Raw -LiteralPath (Join-Path $repoRoot "YUVRaw.vcxproj"))
+$objects = ($project.Project.ItemGroup.ClCompile | Where-Object {
+    $_.Include -like 'src\*.cpp'
+} | ForEach-Object {
+    '"' + (Join-Path $objectDirectory ([IO.Path]::GetFileNameWithoutExtension($_.Include) + '.obj')) + '"'
+}) -join ' '
+$compileWorkflow = "`"$vsdevPath`" -arch=amd64 -host_arch=amd64 >nul 2>&1 && " +
+    "cl /nologo /std:c++17 /EHsc /MDd /utf-8 /I `"$srcDir`" /I `"$imguiInclude`" " +
+    "/I `"$gladInclude`" /I `"$glfwInclude`" /Fe:`"$workflowExe`" /Fo:`"$outDir\\`" " +
+    "`"$workflowSource`" $objects /link /DEBUG /LIBPATH:`"$libraryDirectory`" /LIBPATH:`"$dependencyLibs`" " +
+    "Glad.lib GLFW.lib ImGui.lib raw_rd.lib lcms2.lib zsd.lib jpeg.lib jasperd.lib " +
+    "ws2_32.lib windowscodecs.lib ole32.lib shell32.lib user32.lib opengl32.lib gdi32.lib " +
+    "d3d11.lib dxgi.lib advapi32.lib comdlg32.lib"
+cmd /c $compileWorkflow
+if ($LASTEXITCODE -ne 0) { throw "Document workflow test compilation failed" }
+& $workflowExe
+if ($LASTEXITCODE -ne 0) { throw "Document workflow validation failed" }

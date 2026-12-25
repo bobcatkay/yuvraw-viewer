@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <set>
+#include <tuple>
 
 // windows.h 的 min/max 宏会把下面所有 std::min/std::max 的调用点打断
 #ifndef NOMINMAX
@@ -26,6 +28,90 @@ namespace
 {
     // 原名及 _1 到 _9999；耗尽候选时必须失败，不能返回一个已存在的文件。
     constexpr int32_t kMaxOutputPathCandidates = 10000;
+    constexpr int32_t kRgbChannels = 3;
+
+    struct FPathLess
+    {
+        bool operator()(const std::filesystem::path& A, const std::filesystem::path& B) const
+        {
+            return CompareStringOrdinal(A.c_str(), -1, B.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+        }
+    };
+
+    enum class EPathUse { Input, NewOutput, ReplaceOutput };
+    enum class EReservation { Reserved, Conflict, Error };
+
+    // 未写出的目标通过规范路径占位；已有文件再按卷和文件 ID 去重，保护硬链接等别名。
+    struct FExportReservations
+    {
+        std::set<std::filesystem::path, FPathLess> Names;
+        std::set<std::tuple<DWORD, DWORD, DWORD>> Files;
+
+        EReservation Reserve(const std::filesystem::path& Path, EPathUse Use)
+        {
+            std::error_code ec;
+            auto key = std::filesystem::absolute(Path, ec);
+            if (!ec)
+            {
+                key = std::filesystem::weakly_canonical(key, ec);
+            }
+            if (ec)
+            {
+                LOGE("PlanOutputPaths", "Path normalization failed: %d", ec.value());
+                return EReservation::Error;
+            }
+
+            if (Names.count(key))
+            {
+                return EReservation::Conflict;
+            }
+
+            const DWORD attrs = GetFileAttributesW(Path.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES)
+            {
+                const DWORD error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                {
+                    LOGE("PlanOutputPaths", "File attributes unavailable: %lu", error);
+                    return EReservation::Error;
+                }
+            }
+            else
+            {
+                // 不跟随输出端的链接写入，尤其要避开指向尚不存在文件的链接。
+                if (Use == EPathUse::NewOutput ||
+                    (Use == EPathUse::ReplaceOutput && (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))))
+                {
+                    return EReservation::Conflict;
+                }
+
+                const HANDLE file = CreateFileW(Path.c_str(), 0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE)
+                {
+                    LOGE("PlanOutputPaths", "Cannot open file for identity check: %lu", GetLastError());
+                    return EReservation::Error;
+                }
+                BY_HANDLE_FILE_INFORMATION info = {};
+                const BOOL ok = GetFileInformationByHandle(file, &info);
+                const DWORD error = GetLastError();
+                CloseHandle(file);
+                if (!ok)
+                {
+                    LOGE("PlanOutputPaths", "File identity unavailable: %lu", error);
+                    return EReservation::Error;
+                }
+                if (!Files.emplace(info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow).second)
+                {
+                    return EReservation::Conflict;
+                }
+            }
+
+            Names.insert(std::move(key));
+            return EReservation::Reserved;
+        }
+    };
 
     /**
      * 作用域内的 COM 初始化。GLFW 已经初始化过 COM，这里通常拿到 S_FALSE 或
@@ -131,51 +217,70 @@ namespace
         }
     }
 
-    /**
-     * 缩小：面积平均
-     *
-     * 直接抽点会让高频细节混叠成摩尔纹 —— 对着看 sensor 图案的场景是致命的，
-     * 所以缩小一律把源区域内的像素平均掉。
-     */
+    // 将源像素与目标像素投影到相同的整数坐标系，避免浮点边界遗漏或重复计算。
+    // 一个源像素占 DstSize 个单位，一个目标像素占 SrcSize 个单位。
+    struct FAreaSpan
+    {
+        FAreaSpan(int32_t Index, int32_t SrcSize, int32_t DstSize)
+            : Start(static_cast<int64_t>(Index) * SrcSize)
+            , Stop(Start + SrcSize)
+            , Step(DstSize)
+            , Begin(static_cast<int32_t>(Start / Step))
+            , End(static_cast<int32_t>((Stop + Step - 1) / Step))
+        {}
+
+        uint64_t Overlap(int32_t SourceIndex) const
+        {
+            const int64_t left = static_cast<int64_t>(SourceIndex) * Step;
+            return static_cast<uint64_t>(std::min(Stop, left + Step) - std::max(Start, left));
+        }
+
+        int64_t Start;
+        int64_t Stop;
+        int32_t Step;
+        int32_t Begin;
+        int32_t End;
+    };
+
+    // 面积平均：整数倍缩小时直接求和，其余比例按每个源像素的实际覆盖面积加权。
     void ResampleArea(
         const std::vector<uint8_t>& Src, int32_t SrcWidth, int32_t SrcHeight,
         std::vector<uint8_t>& Dst, int32_t DstWidth, int32_t DstHeight)
     {
+        const bool bWholePixels = SrcWidth % DstWidth == 0 && SrcHeight % DstHeight == 0;
+        const uint64_t area = bWholePixels
+            ? static_cast<uint64_t>(SrcWidth / DstWidth) * (SrcHeight / DstHeight)
+            : static_cast<uint64_t>(SrcWidth) * SrcHeight;
+
         for (int32_t dy = 0; dy < DstHeight; ++dy)
         {
-            int32_t y0 = static_cast<int32_t>(static_cast<int64_t>(dy) * SrcHeight / DstHeight);
-            int32_t y1 = static_cast<int32_t>(static_cast<int64_t>(dy + 1) * SrcHeight / DstHeight);
-
-            y0 = std::min(y0, SrcHeight - 1);
-            y1 = std::min(std::max(y1, y0 + 1), SrcHeight);
+            const FAreaSpan y(dy, SrcHeight, DstHeight);
 
             for (int32_t dx = 0; dx < DstWidth; ++dx)
             {
-                int32_t x0 = static_cast<int32_t>(static_cast<int64_t>(dx) * SrcWidth / DstWidth);
-                int32_t x1 = static_cast<int32_t>(static_cast<int64_t>(dx + 1) * SrcWidth / DstWidth);
+                const FAreaSpan x(dx, SrcWidth, DstWidth);
+                // 最坏累加值为 255 * 源像素数，大图缩成 1x1 会超过 uint32_t。
+                uint64_t sum[kRgbChannels] = {};
 
-                x0 = std::min(x0, SrcWidth - 1);
-                x1 = std::min(std::max(x1, x0 + 1), SrcWidth);
-
-                uint32_t sum[3] = { 0, 0, 0 };
-                const uint32_t count = static_cast<uint32_t>(y1 - y0) * static_cast<uint32_t>(x1 - x0);
-
-                for (int32_t sy = y0; sy < y1; ++sy)
+                for (int32_t sy = y.Begin; sy < y.End; ++sy)
                 {
-                    const uint8_t* row = Src.data() + (static_cast<size_t>(sy) * SrcWidth + x0) * 3;
+                    const uint8_t* row = Src.data() + (static_cast<size_t>(sy) * SrcWidth + x.Begin) * kRgbChannels;
+                    const uint64_t rowWeight = bWholePixels ? 1 : y.Overlap(sy);
 
-                    for (int32_t sx = x0; sx < x1; ++sx, row += 3)
+                    for (int32_t sx = x.Begin; sx < x.End; ++sx, row += kRgbChannels)
                     {
-                        sum[0] += row[0];
-                        sum[1] += row[1];
-                        sum[2] += row[2];
+                        const uint64_t weight = bWholePixels ? 1 : rowWeight * x.Overlap(sx);
+                        sum[0] += row[0] * weight;
+                        sum[1] += row[1] * weight;
+                        sum[2] += row[2] * weight;
                     }
                 }
 
-                uint8_t* out = Dst.data() + (static_cast<size_t>(dy) * DstWidth + dx) * 3;
-                out[0] = static_cast<uint8_t>((sum[0] + count / 2) / count);
-                out[1] = static_cast<uint8_t>((sum[1] + count / 2) / count);
-                out[2] = static_cast<uint8_t>((sum[2] + count / 2) / count);
+                uint8_t* out = Dst.data() + (static_cast<size_t>(dy) * DstWidth + dx) * kRgbChannels;
+                for (int32_t c = 0; c < kRgbChannels; ++c)
+                {
+                    out[c] = static_cast<uint8_t>((sum[c] + area / 2) / area);
+                }
             }
         }
     }
@@ -505,48 +610,73 @@ namespace FImageExporter
 
     std::string MakeOutputPath(const FExportSettings& Settings, const std::string& SourcePath)
     {
-        const std::filesystem::path source = std::filesystem::u8path(SourcePath);
+        std::vector<std::string> paths;
+        std::string error;
+        return PlanOutputPaths(Settings, { SourcePath }, paths, error) ? paths.front() : std::string();
+    }
 
-        std::filesystem::path directory = Settings.OutputDirectory.empty()
-            ? source.parent_path()
-            : std::filesystem::u8path(Settings.OutputDirectory);
+    bool PlanOutputPaths(
+        const FExportSettings& Settings,
+        const std::vector<std::string>& SourcePaths,
+        std::vector<std::string>& OutPaths,
+        std::string& OutError)
+    {
+        OutPaths.clear();
+        OutError.clear();
+        auto fail = [&OutError](const std::string& path) {
+            OutError = FLocalization::Text(EUiText::ExportOutputPathUnavailable);
+            OutError += "\n" + path;
+            return false;
+        };
 
-        const std::string stem = source.stem().u8string();
+        // 所有输入先占位，不能让前一个输出改写后面尚未读取的源文件。
+        FExportReservations reservations;
+        for (const auto& path : SourcePaths)
+        {
+            if (path.empty() ||
+                reservations.Reserve(std::filesystem::u8path(path), EPathUse::Input) == EReservation::Error)
+            {
+                return fail(path);
+            }
+        }
+
         const std::string extension = GetExtension(Settings.Format);
-
-        std::filesystem::path candidate = directory / std::filesystem::u8path(stem + extension);
-
-        if (Settings.bOverwrite)
+        std::vector<std::string> paths;
+        paths.reserve(SourcePaths.size());
+        for (const auto& path : SourcePaths)
         {
-            return candidate.u8string();
+            const auto source = std::filesystem::u8path(path);
+            const auto directory = Settings.OutputDirectory.empty()
+                ? source.parent_path()
+                : std::filesystem::u8path(Settings.OutputDirectory);
+            const std::string stem = source.stem().u8string();
+            int32_t suffix = 0;
+            for (; suffix < kMaxOutputPathCandidates; ++suffix)
+            {
+                const std::string name = suffix == 0 ? stem : stem + "_" + std::to_string(suffix);
+                const auto candidate = directory / std::filesystem::u8path(name + extension);
+                // 覆盖只适用于原始目标名，自动生成的后缀不能覆盖其他已有文件。
+                const auto use = Settings.bOverwrite && suffix == 0 ? EPathUse::ReplaceOutput : EPathUse::NewOutput;
+                const auto status = reservations.Reserve(candidate, use);
+                if (status == EReservation::Error)
+                {
+                    return fail(candidate.u8string());
+                }
+                if (status == EReservation::Reserved)
+                {
+                    paths.push_back(candidate.u8string());
+                    break;
+                }
+            }
+            if (suffix == kMaxOutputPathCandidates)
+            {
+                LOGE("PlanOutputPaths", "No available output name after %d candidates", kMaxOutputPathCandidates);
+                return fail((directory / std::filesystem::u8path(stem + extension)).u8string());
+            }
         }
 
-        // 不覆盖：依次试 _1、_2……源文件本身就是同名同格式时也走这条路径，
-        // 否则"把 a.png 导出成 png"会把源文件读到一半又写回去
-        for (int32_t suffix = 0; suffix < kMaxOutputPathCandidates; ++suffix)
-        {
-            if (suffix > 0)
-            {
-                candidate = directory / std::filesystem::u8path(
-                    stem + "_" + std::to_string(suffix) + extension);
-            }
-
-            std::error_code ec;
-            const bool bExists = std::filesystem::exists(candidate, ec);
-            if (ec)
-            {
-                // 无法检查也不能当作不存在，否则“不覆盖”可能变成覆盖写入。
-                LOGE("MakeOutputPath", "Failed to inspect output path: %s", ec.message().c_str());
-                return {};
-            }
-            if (!bExists)
-            {
-                return candidate.u8string();
-            }
-        }
-
-        LOGE("MakeOutputPath", "No available output name after %d candidates", kMaxOutputPathCandidates);
-        return {};
+        OutPaths = std::move(paths);
+        return true;
     }
 
     bool Export(

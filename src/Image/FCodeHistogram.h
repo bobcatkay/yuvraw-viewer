@@ -29,7 +29,7 @@ public:
         }
 
         const int32_t binCount = 1 << InBitDepth;
-        Bins.assign(static_cast<std::size_t>(binCount), 0.0f);
+        Bins.assign(static_cast<std::size_t>(binCount), 0);
         BitDepth = InBitDepth;
         MaxCode = binCount - 1;
         return true;
@@ -73,11 +73,11 @@ public:
         }
         else
         {
-            Bins[static_cast<std::size_t>(code)] += 1.0f;
+            ++Bins[static_cast<std::size_t>(code)];
         }
     }
 
-    const std::vector<float>& GetBins() const { return Bins; }
+    const std::vector<int64_t>& GetBins() const { return Bins; }
     int32_t GetBitDepth() const { return BitDepth; }
     int32_t GetMaxCode() const { return MaxCode; }
     int64_t GetBelowRangeCount() const { return BelowRangeCount; }
@@ -115,17 +115,20 @@ public:
         {
             const FCodeRange range = GetCodeRange(plotIndex, plotCount);
 
+            int64_t count = 0;
             for (int32_t code = range.First; code <= range.Last; ++code)
             {
-                plotBins[static_cast<std::size_t>(plotIndex)] += Bins[static_cast<std::size_t>(code)];
+                count += Bins[static_cast<std::size_t>(code)];
             }
+            plotBins[static_cast<std::size_t>(plotIndex)] = static_cast<float>(count);
         }
 
         return plotBins;
     }
 
 private:
-    std::vector<float> Bins;
+    // float 在单桶超过 2^24 时加一会丢失增量；只有绘图高度允许近似。
+    std::vector<int64_t> Bins;
     int32_t BitDepth = 0;
     int32_t MaxCode = 0;
     int64_t BelowRangeCount = 0;

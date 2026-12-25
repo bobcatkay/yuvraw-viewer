@@ -2131,6 +2131,12 @@ namespace
         exposure.ExposureStops = 1.5f;
         add("exposure_only", EImageFormat::RGB8, exposure);
 
+        FDisplaySettings sdrAfterPq = aces;
+        sdrAfterPq.Transfer = EColorTransfer::SDR;
+        sdrAfterPq.ExposureStops = exposure.ExposureStops;
+        add("sdr_after_pq_aces", EImageFormat::RGB8, sdrAfterPq).CustomSourceBytes =
+            BuildPipelineSourceBytes();
+
         FDisplaySettings darker = base;
         darker.ExposureStops = -2.0f;
         add("exposure_negative", EImageFormat::RGBA8, darker);
@@ -2266,9 +2272,15 @@ namespace
 
         std::vector<uint8_t> cpuRgb;
 
+        // SDR 固定用 Clip 生成真值。GPU 仍收到带历史偏好的设置，避免两端同错时测试误过。
+        FDisplaySettings referenceDisplay = TestCase.Display;
+        if (referenceDisplay.Transfer == EColorTransfer::SDR)
+        {
+            referenceDisplay.ToneMap = EToneMapOperator::Clip;
+        }
         if (!FImageSampler::ConvertToRgb8(
                 *image,
-                TestCase.Display,
+                referenceDisplay,
                 EBayerPattern::RGGB,
                 cpuRgb))
         {

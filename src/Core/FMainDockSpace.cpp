@@ -40,6 +40,7 @@ namespace
         }
 
         constexpr int32_t maximumSide = 160;
+        preview.Display = Display;
         preview.SourceFormat = Source.GetFormat();
         preview.SourceWidth = Source.GetWidth();
         preview.SourceHeight = Source.GetHeight();
@@ -154,8 +155,6 @@ namespace
     constexpr int32_t kCacheCapacityInputFastStep = 100;
     constexpr float kImageLoadFailureToastSeconds = 3.5f;
     constexpr float kProjectReleasesFailureToastSeconds = 4.0f;
-    constexpr int64_t kSlowHistogramLogMilliseconds = 16;
-    constexpr int64_t kSlowHistogramLogIntervalMilliseconds = 1000;
     constexpr std::chrono::seconds kSingleImageCompareHintDuration(3);
 
     constexpr ImU32 kAboutAccentColor = IM_COL32(16, 87, 100, 255);
@@ -707,10 +706,15 @@ void FMainDockSpace::Initialize(GLFWwindow* MainWindow)
     PropertyPanel->SetOnFormatPresetApplied(
         [this]() { SubmitPanelToDocument(); });
 
-    // 显示设置不参与解码，直接写进目标文档即可，但直方图统计要跟着色彩标准走
     PropertyPanel->SetOnDisplaySettingsChanged([this](const FDisplaySettings& Settings) {
         if (FImageDocument* target = GetTargetDocument())
         {
+            // 两路 RGB8 都按主图解读。通道隔离、视图缩放和平移不参与差值计算。
+            if (target == Document.get() &&
+                FImageCompare::ConversionChanged(target->GetDisplaySettings(), Settings))
+            {
+                InvalidateDifference();
+            }
             target->SetDisplaySettings(Settings);
         }
 
@@ -777,6 +781,10 @@ void FMainDockSpace::Initialize(GLFWwindow* MainWindow)
         ComputeDiff(Gain);
     });
 
+    ComparePanel->SetOnGainChanged([this]() {
+        InvalidateDifference(true);
+    });
+
     ComparePanel->SetOnClearMain([this]() {
         PendingDocumentClose = Document.get();
     });
@@ -840,7 +848,7 @@ void FMainDockSpace::ClearMainDocument()
 
     CacheDocumentConfiguration(Document.get());
 
-    if (CompareDocument->IsValid())
+    if (CompareDocument->IsValid() || CompareDocument->HasFailedLoad())
     {
         const FImageViewSettings remainingView =
             ImageViewer->GetViewSettings(CompareDocument.get());
@@ -1006,8 +1014,7 @@ void FMainDockSpace::CacheDocumentConfiguration(FImageDocument* Target)
         return;
     }
 
-    // CommitLoadResult 失败时仍保留上一幅图的像素用于显示，但路径和参数已经是
-    // 本次失败请求。只有“当前路径的最近一次加载成功”才能进入文件缓存和目录历史。
+    // 失败草稿及其背后的预览都不应覆盖已有的文件缓存或目录历史。
     if (!Target->IsValid()
         || !Target->GetLastError().empty()
         || !Target->GetParams().IsValid())
@@ -1081,26 +1088,6 @@ bool FMainDockSpace::TryGetCachedConfiguration(
         OutConfiguration);
 }
 
-void FMainDockSpace::ApplyDocumentConfiguration(
-    FImageDocument* Target,
-    const FImageConfiguration* Configuration)
-{
-    if (!Target)
-    {
-        return;
-    }
-
-    Target->SetDisplaySettings(
-        Configuration ? Configuration->DisplaySettings : FDisplaySettings{});
-
-    if (ImageViewer)
-    {
-        ImageViewer->SetViewSettings(
-            Target,
-            Configuration ? Configuration->ViewSettings : FImageViewSettings{});
-    }
-}
-
 FImageDocument* FMainDockSpace::GetDocumentForLoadTarget(
     EImageLoadTarget Target) const
 {
@@ -1150,8 +1137,7 @@ bool FMainDockSpace::QueueImageLoad(
     const bool bWillCompleteSingleImagePair =
         IsSingleImageViewTarget(currentViewTarget) &&
         IsSingleImageViewTarget(SuccessViewTarget) &&
-        oppositeDocument && oppositeDocument->GetImageData() &&
-        oppositeDocument->GetImageData()->IsValid();
+        oppositeDocument && oppositeDocument->IsValid();
 
     if (bWillCompleteSingleImagePair && ImageViewer)
     {
@@ -1228,6 +1214,7 @@ bool FMainDockSpace::QueueImageLoad(
         "%s",
         "Executing image request synchronously because the background service is unavailable");
     Request.EnqueuedAt = submittedAt;
+    Request.TextureLoadOptions = FUserSettings::GetTextureLoadOptions();
     FImageLoadResult result =
         FAsyncImageLoader::DecodeOnCallingThread(std::move(Request));
 
@@ -1287,14 +1274,8 @@ void FMainDockSpace::CompleteImageLoad(FImageLoadResult Result)
         configurationIndex = static_cast<int32_t>(pending.AttemptConfigurations.size()) - 1;
     }
 
-    if (configurationIndex >= 0)
-    {
-        ApplyDocumentConfiguration(
-            target,
-            &pending.AttemptConfigurations[static_cast<size_t>(configurationIndex)]);
-        Result.bPreserveRawSettings = pending.bCacheHit && configurationIndex == 0 &&
-            target->GetDisplaySettings().Raw.bConfigured;
-    }
+    // QueueImageLoad 保证每个尝试都有一份配置，全部失败时编辑最后一次尝试。
+    const auto& configuration = pending.AttemptConfigurations[static_cast<size_t>(configurationIndex)];
 
     const bool bPrepared =
         Result.HasDecodedImage() &&
@@ -1310,11 +1291,10 @@ void FMainDockSpace::CompleteImageLoad(FImageLoadResult Result)
     const std::string parameterSource = Result.ParameterSource;
     const bool bSharedUploadUsed = Result.bSharedUploadUsed;
     const FImageLoadTimings timings = Result.Timings;
+    InvalidateDifference();
     if (bPrepared)
     {
-        // 差值图绑定旧的两份像素；任一源图换代成功时立即作废，避免显示陈旧结果。
-        DiffDocument->Clear();
-        ComparePanel->SetStats(FCompareStats());
+        ImageViewer->SetViewSettings(target, configuration.ViewSettings);
 
         if (pending.Target == EImageLoadTarget::Compare)
         {
@@ -1329,9 +1309,17 @@ void FMainDockSpace::CompleteImageLoad(FImageLoadResult Result)
         // 不能再无条件退回单图，否则文件浏览器连续切图会破坏当前对比上下文。
         ComparePanel->SetViewTarget(pending.SuccessViewTarget);
     }
+    else
+    {
+        // 对比图失败时继续显示主图，但让属性面板直接编辑失败槽位。
+        ComparePanel->SetViewTarget(EViewTarget::Main);
+        PropertyPanel->SetTarget(pending.Target == EImageLoadTarget::Compare
+            ? EPropertyTarget::Compare : EPropertyTarget::Main);
+        bPendingSelectPropertyPanel = true;
+    }
 
     const auto commitStart = std::chrono::steady_clock::now();
-    const bool bCommitted = target->CommitLoadResult(std::move(Result));
+    const bool bCommitted = target->CommitLoadResult(std::move(Result), &configuration.DisplaySettings);
     const auto commitMilliseconds =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - commitStart).count();
@@ -1390,7 +1378,15 @@ void FMainDockSpace::CompleteImageLoad(FImageLoadResult Result)
 
     if (pending.Target == EImageLoadTarget::Main)
     {
-        StartDeferredCompareLoad();
+        if (bCommitted)
+        {
+            StartDeferredCompareLoad();
+        }
+        else
+        {
+            // 延后请求只属于这次主图加载，不能在用户另选文件时意外配对。
+            DeferredCompareLoad.reset();
+        }
     }
 }
 
@@ -1534,13 +1530,24 @@ void FMainDockSpace::OpenMainPath(
         FileExplorer->SetCurrentDirectory(parent.u8string());
     }
 
-    const bool bSelfDescribing =
-        FImageLoaderFactory::IsSelfDescribingFile(Path);
+    auto plan = BuildFileLoadPlan(Path);
+    QueueImageLoad(
+        std::move(plan.Request),
+        std::move(plan.Configurations),
+        SuccessViewTarget,
+        true,
+        plan.bCacheHit);
+}
+
+FMainDockSpace::FFileLoadPlan FMainDockSpace::BuildFileLoadPlan(const std::string& Path)
+{
+    const auto nativePath = std::filesystem::u8path(Path);
+    const bool bSelfDescribing = FImageLoaderFactory::IsSelfDescribingFile(Path);
     uint64_t fileSize = 0;
 
     if (!bSelfDescribing)
     {
-        ec.clear();
+        std::error_code ec;
         const uintmax_t nativeFileSize =
             std::filesystem::file_size(nativePath, ec);
 
@@ -1605,6 +1612,8 @@ void FMainDockSpace::OpenMainPath(
 
     if (bAddInheritedAttempt)
     {
+        // 目录历史可以复用同批图的布局，不能把上一帧手工导入的校正当成本帧配置。
+        previousProperties.DisplaySettings.Raw = {};
         request.Attempts.push_back(MakeExplicitLoadAttempt(
             previousProperties.LoadParams,
             "previous image with matching extension in directory"));
@@ -1650,12 +1659,7 @@ void FMainDockSpace::OpenMainPath(
     configurations.push_back(MakeImageConfiguration(
         FImageLoadParams::Default()));
 
-    QueueImageLoad(
-        std::move(request),
-        std::move(configurations),
-        SuccessViewTarget,
-        true,
-        bCacheHit);
+    return { std::move(request), std::move(configurations), bCacheHit };
 }
 
 void FMainDockSpace::OpenPathWithParams(const std::string& Path, const FImageLoadParams& Params)
@@ -1815,6 +1819,15 @@ bool FMainDockSpace::OpenComparePathInternal(
         return true;
     }
 
+    if (!Document->IsValid())
+    {
+        // 两个“添加对比图”入口共用此处。首张图按主图自行识别，不套用空参数。
+        DeferredCompareLoad.reset();
+        LOGI("OpenComparePath", "%s", "Opening first image as main");
+        OpenPath(Path);
+        return true;
+    }
+
     CacheDocumentConfiguration(CompareDocument.get());
 
     FImageConfiguration cachedConfiguration;
@@ -1929,11 +1942,11 @@ void FMainDockSpace::SyncPanelFromDocument()
         return;
     }
 
-    const FImageLoadParams& params = target->GetParams();
+    const FImageSource& edit = target->GetEditSource();
 
-    PropertyPanel->SetLoadParams(params);
-    PropertyPanel->SetDisplaySettings(target->GetDisplaySettings());
-    PropertyPanel->SetImageData(target->GetImageData());
+    PropertyPanel->SetLoadParams(edit.Params);
+    PropertyPanel->SetDisplaySettings(edit.Display);
+    PropertyPanel->SetImageData(target->IsValid() ? target->GetImageData() : nullptr);
 
     if (ImageViewer)
     {
@@ -1941,12 +1954,10 @@ void FMainDockSpace::SyncPanelFromDocument()
     }
 
     // 自带文件头的格式参数不可改；失败原因与文件/图像大小则用来解释"为什么改了没生效"
-    PropertyPanel->SetParamsEditable(!target->IsSelfDescribing());
+    PropertyPanel->SetParamsEditable(!edit.IsSelfDescribing());
     PropertyPanel->SetLoadError(target->GetLastError());
-    PropertyPanel->SetFileInfo(
-        target->GetFileSize(),
-        target->GetFilePath().empty() ? 0 : target->GetImageSize());
-    PropertyPanel->SetSourceFile(target->GetFilePath());
+    PropertyPanel->SetFileInfo(edit.FileSize, edit.FilePath.empty() ? 0 : edit.GetImageSize());
+    PropertyPanel->SetSourceFile(edit.FilePath);
 
     RebuildHistogram();
 }
@@ -1971,6 +1982,10 @@ void FMainDockSpace::ApplyDisplaySettings(const FDisplaySettings& Display)
         return;
     }
 
+    if (FImageCompare::ConversionChanged(Document->GetDisplaySettings(), Display))
+    {
+        InvalidateDifference();
+    }
     Document->SetDisplaySettings(Display);
 
     // 显示设置不影响解码，不必重新加载；但直方图是按当前解读统计的，必须重算
@@ -1986,7 +2001,8 @@ void FMainDockSpace::SubmitPanelToDocument()
         return;
     }
 
-    if (target->GetFilePath().empty())
+    const FImageSource& edit = target->GetEditSource();
+    if (edit.FilePath.empty())
     {
         return;
     }
@@ -1994,21 +2010,25 @@ void FMainDockSpace::SubmitPanelToDocument()
     const FImageLoadParams loadParams = PropertyPanel->GetLoadParams();
     FImageConfiguration configuration = MakeImageConfiguration(
         loadParams,
-        target->GetDisplaySettings(),
+        edit.Display,
         ImageViewer->GetViewSettings(target));
 
     FImageLoadRequest request;
     request.Target = target == CompareDocument.get()
         ? EImageLoadTarget::Compare
         : EImageLoadTarget::Main;
-    request.FilePath = target->GetFilePath();
+    request.FilePath = edit.FilePath;
     request.Attempts.push_back(MakeExplicitLoadAttempt(
         loadParams,
         "property panel"));
 
     EViewTarget successViewTarget = ComparePanel->GetViewTarget();
 
-    if (request.Target == EImageLoadTarget::Main &&
+    if (request.Target == EImageLoadTarget::Compare && target->HasFailedLoad())
+    {
+        successViewTarget = ComparePanel->GetRememberedCompareViewTarget();
+    }
+    else if (request.Target == EImageLoadTarget::Main &&
         successViewTarget == EViewTarget::Diff)
     {
         successViewTarget = EViewTarget::Main;
@@ -2060,35 +2080,26 @@ void FMainDockSpace::RebuildHistogram()
     // 色彩设置按图存放，统计用的是被统计那幅图自己的设置
     const FDisplaySettings& display = active ? active->GetDisplaySettings() : Document->GetDisplaySettings();
 
-    const auto rebuildStart = std::chrono::steady_clock::now();
     HistogramPanel->Rebuild(
-        active ? active->GetImageData() : nullptr,
+        active && active->IsValid() ? active->GetImageSnapshot() : nullptr,
         display,
         active ? active->GetParams().BayerPattern : Document->GetParams().BayerPattern);
-    const auto rebuildMilliseconds =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - rebuildStart).count();
+}
 
-    // 只记录超过一帧预算的慢刷新，避免属性拖动等高频路径持续刷日志。
-    static std::chrono::steady_clock::time_point lastSlowRebuildLog;
-    const auto now = std::chrono::steady_clock::now();
-    const bool bLogIntervalElapsed =
-        lastSlowRebuildLog.time_since_epoch().count() == 0 ||
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - lastSlowRebuildLog).count() >=
-            kSlowHistogramLogIntervalMilliseconds;
-
-    if (rebuildMilliseconds >= kSlowHistogramLogMilliseconds &&
-        bLogIntervalElapsed)
+void FMainDockSpace::InvalidateDifference(bool bKeepStats)
+{
+    if (ComparePanel->GetViewTarget() == EViewTarget::Diff)
     {
-        lastSlowRebuildLog = now;
-        const FImageData* data = active ? active->GetImageData() : nullptr;
-        LOGW(
-            "Histogram",
-            "Slow histogram rebuild: %lld ms (%dx%d)",
-            static_cast<long long>(rebuildMilliseconds),
-            data ? data->GetWidth() : 0,
-            data ? data->GetHeight() : 0);
+        ComparePanel->SetViewTarget(EViewTarget::Main);
+    }
+    if (DiffDocument->GetImageData())
+    {
+        LOGD("ImageCompare", "Discarded difference image (keepStats=%d)", bKeepStats ? 1 : 0);
+        DiffDocument->Clear();
+    }
+    if (!bKeepStats)
+    {
+        ComparePanel->SetStats({});
     }
 }
 
@@ -2097,7 +2108,8 @@ void FMainDockSpace::ComputeDiff(float Gain)
     const FImageData* a = Document ? Document->GetImageData() : nullptr;
     const FImageData* b = CompareDocument ? CompareDocument->GetImageData() : nullptr;
 
-    if (!a || !b || AsyncJob.IsRunning() || PendingImageLoad)
+    if (!a || !b || !Document->IsValid() || !CompareDocument->IsValid() ||
+        AsyncJob.IsRunning() || PendingImageLoad)
     {
         return;
     }
@@ -2134,7 +2146,15 @@ void FMainDockSpace::ComputeDiff(float Gain)
             {
                 // 建纹理要 GL 上下文，只能在主线程做，所以这一步留到收尾
                 DiffDocument->SetImageData(std::move(*diff), FLocalization::Text(EUiText::GeneratedDifferenceName));
-                ComparePanel->SetViewTarget(EViewTarget::Diff);
+                if (DiffDocument->IsValid())
+                {
+                    ComparePanel->SetViewTarget(EViewTarget::Diff);
+                }
+                else
+                {
+                    FToast::Show(DiffDocument->GetLastError().c_str());
+                    InvalidateDifference(true);
+                }
                 RebuildHistogram();
             }
         });
@@ -2177,16 +2197,15 @@ void FMainDockSpace::RequestExportCurrentImage()
 
     FImageDocument* active = GetDisplayedDocument();
 
-    if (!active || !active->GetImageData())
+    if (!active || !active->IsValid())
     {
+        FToast::Show(FLocalization::Text(EUiText::NoImageData));
         return;
     }
 
     std::string sourcePath = active->GetFilePath();
 
-    std::error_code ec;
-
-    if (!std::filesystem::is_regular_file(std::filesystem::u8path(sourcePath), ec))
+    if (active == DiffDocument.get())
     {
         // 差值图这类计算产物没有源文件，FilePath 里放的是 "<差值图>" 这种标签，
         // 直接拿去拼路径会生成非法文件名，改由主图的目录与主名派生
@@ -2199,6 +2218,7 @@ void FMainDockSpace::RequestExportCurrentImage()
     FExportRequest request;
     request.SourcePaths.push_back(sourcePath);
     request.bUseLoadedImage = true;
+    request.LoadedImage = active->GetImageSnapshot();
 
     const FImageData* data = active->GetImageData();
 
@@ -2226,121 +2246,128 @@ void FMainDockSpace::RequestExportFiles(const std::vector<std::string>& Paths)
     request.SourcePaths = Paths;
     request.bUseLoadedImage = false;
 
-    // 面板上的尺寸预览按第一个文件估算：已经打开的那个直接读，
-    // 其余靠文件名解析，都拿不到就退回主图的加载参数
-    const FImageLoadParams& baseParams = Document->GetParams();
-
-    EImageFormat previewFormat = baseParams.Format;
-    int32_t previewWidth = baseParams.Width;
-    int32_t previewHeight = baseParams.Height;
+    if (Document->IsValid())
+    {
+        // 真正切图时会先归档当前主图。右键没有切图，也要让同目录的未缓存文件
+        // 经过同一套后缀和帧大小检查，且不挤掉即将导出的单图缓存。
+        DirectoryImagePropertyHistory.Remember(Document->GetFilePath(), Document->GetParams(),
+            Document->GetDisplaySettings(), Document->IsSelfDescribing());
+        if (Paths.size() > 1)
+        {
+            request.MainParams = Document->GetParams();
+            request.MainDisplay = Document->GetDisplaySettings();
+        }
+    }
 
     const std::string& first = Paths.front();
-
-    if (Document->GetImageData() && Document->GetFilePath() == first)
-    {
-        const FImageData* data = Document->GetImageData();
-
-        previewFormat = data->GetFormat();
-        previewWidth = data->GetWidth();
-        previewHeight = data->GetHeight();
-    }
-    else
-    {
-        int32_t parsedWidth = 0;
-        int32_t parsedHeight = 0;
-        const EImageFormat parsedFormat = ParseImageInfoFromFilename(first, parsedWidth, parsedHeight);
-
-        if (parsedWidth > 0 && parsedHeight > 0)
-        {
-            previewWidth = parsedWidth;
-            previewHeight = parsedHeight;
-        }
-
-        if (parsedFormat != EImageFormat::Unknown)
-        {
-            previewFormat = parsedFormat;
-        }
-
-        std::error_code fileSizeError;
-        const uint64_t fileSize =
-            static_cast<uint64_t>(std::filesystem::file_size(
-                std::filesystem::u8path(first),
-                fileSizeError));
-        int32_t visibleWidth = 0;
-        int32_t detectedStride = 0;
-
-        if (!fileSizeError &&
-            TryResolveAndroidSemiplanarStride(
-                first,
-                previewFormat,
-                previewWidth,
-                previewHeight,
-                fileSize,
-                visibleWidth,
-                detectedStride))
-        {
-            previewWidth = visibleWidth;
-        }
-    }
-
+    const auto plan = BuildExportLoadPlan(first, request);
+    const auto& candidate = plan.Configurations.front();
+    const auto preview = plan.Request.Attempts.front().Mode == EImageLoadMode::Automatic
+        ? FAsyncImageLoader::PreviewAutomaticParams(first) : candidate.LoadParams;
     ExportPanel->Open(
         request,
         GetDefaultExportDirectory(first),
-        previewFormat,
-        previewWidth,
-        previewHeight,
-        Document->GetDisplaySettings());
+        preview.Format,
+        preview.Width,
+        preview.Height,
+        candidate.DisplaySettings);
 }
 
-std::unique_ptr<FImageData> FMainDockSpace::LoadForExport(const std::string& Path, const FImageLoadParams& BaseParams)
+FMainDockSpace::FFileLoadPlan FMainDockSpace::BuildExportLoadPlan(
+    const std::string& Path, const FExportRequest& Request)
 {
-    // 自带文件头的格式不套用任何参数（工厂内部也会兜这一层，这里显式跳过还能省掉文件名解析）
-    if (FImageLoaderFactory::IsSelfDescribingFile(Path))
+    FFileLoadPlan plan;
+    plan.Request.FilePath = Path;
+
+    if (Request.bUseMainSettings && Request.MainParams)
     {
-        return FImageLoaderFactory::LoadImage(Path, nullptr);
+        plan.Request.Attempts.push_back(MakeExplicitLoadAttempt(*Request.MainParams, "export main settings"));
+        plan.Configurations.push_back(MakeImageConfiguration(*Request.MainParams, Request.MainDisplay));
+        return plan;
     }
 
-    FImageLoadParams params = BaseParams;
-
-    int32_t parsedWidth = 0;
-    int32_t parsedHeight = 0;
-    const EImageFormat parsedFormat = ParseImageInfoFromFilename(Path, parsedWidth, parsedHeight);
-
-    if (parsedWidth > 0 && parsedHeight > 0)
+    // 当前两张图可能还未归档，尤其缓存容量为零时，按文档的实际参数重新读取。
+    for (const auto* document : { Document.get(), CompareDocument.get() })
     {
-        params.Width = parsedWidth;
-        params.Height = parsedHeight;
-        params.Stride = 0;
+        if (document->IsValid() && (document->GetFilePath() == Path ||
+            BuildImageConfigCacheKey(document->GetFilePath()) == BuildImageConfigCacheKey(Path)))
+        {
+            plan.Request.Attempts.push_back(MakeExplicitLoadAttempt(document->GetParams(), "open document"));
+            plan.Configurations.push_back(MakeImageConfiguration(
+                document->GetParams(), document->GetDisplaySettings()));
+            return plan;
+        }
+    }
+    return BuildFileLoadPlan(Path);
+}
+
+std::shared_ptr<FMainDockSpace::FExportJob> FMainDockSpace::BuildExportJob(
+    const FExportSettings& Settings, const FExportRequest& Request, bool bPreview)
+{
+    auto job = std::make_shared<FExportJob>();
+
+    job->Settings = Settings;
+    if (bPreview)
+    {
+        job->SourcePaths.push_back(Request.SourcePaths.front());
+    }
+    else
+    {
+        job->SourcePaths = Request.SourcePaths;
+    }
+    if (Request.bUseLoadedImage)
+    {
+        // 弹窗存在期间也可能经拖放或快捷键换图，不能把新像素写进旧文件名。
+        FImageDocument* active = GetDisplayedDocument();
+        job->LoadedImage = Request.LoadedImage.lock();
+        if (!active || !active->IsValid() || active->GetImageData() != job->LoadedImage.get())
+        {
+            LOGW("BuildExportJob", "%s", "Source changed while the export dialog was open");
+            return nullptr;
+        }
+        job->BayerPattern = active->GetParams().BayerPattern;
+    }
+    else
+    {
+        job->bUseMainSettings = Request.bUseMainSettings && Request.MainParams.has_value();
+        job->bOverrideMatrix = Request.bOverrideMatrix;
+        job->bOverrideRange = Request.bOverrideRange;
+        job->FilePlans.reserve(job->SourcePaths.size());
+        for (const auto& path : job->SourcePaths)
+        {
+            job->FilePlans.push_back(BuildExportLoadPlan(path, Request));
+        }
+    }
+    return job;
+}
+
+std::shared_ptr<const FImageData> FMainDockSpace::ResolveExportSource(
+    const FExportJob& Job, size_t Index, FExportSettings& Settings, EBayerPattern& Pattern)
+{
+    Settings = Job.Settings;
+    Pattern = Job.BayerPattern;
+    if (Job.LoadedImage)
+    {
+        return Job.LoadedImage;
     }
 
-    if (parsedFormat != EImageFormat::Unknown)
+    const auto& plan = Job.FilePlans[Index];
+    auto decoded = FAsyncImageLoader::DecodeOnCallingThread(plan.Request);
+    if (!decoded.HasDecodedImage())
     {
-        params.SetDetectedFormat(parsedFormat);
+        return nullptr;
     }
 
-    std::error_code fileSizeError;
-    const uint64_t fileSize =
-        static_cast<uint64_t>(std::filesystem::file_size(
-            std::filesystem::u8path(Path),
-            fileSizeError));
-    int32_t visibleWidth = 0;
-    int32_t detectedStride = 0;
-
-    if (!fileSizeError &&
-        TryResolveAndroidSemiplanarStride(
-            Path,
-            params.Format,
-            params.Width,
-            params.Height,
-            fileSize,
-            visibleWidth,
-            detectedStride))
+    // 解码器会在缓存、目录继承和自动识别之间回退，显示参数必须跟随命中的候选。
+    if (!Job.bUseMainSettings)
     {
-        params.Width = visibleWidth;
-        params.Stride = detectedStride;
+        const auto& config = plan.Configurations.at(decoded.SuccessfulAttemptIndex);
+        Settings.Display = decoded.ResolveDisplay(config.DisplaySettings);
+        if (Job.bOverrideMatrix) Settings.Display.ColorSpace = Job.Settings.Display.ColorSpace;
+        if (Job.bOverrideRange) Settings.Display.ColorRange = Job.Settings.Display.ColorRange;
     }
-
-    return FImageLoaderFactory::LoadImage(Path, params.IsValid() ? &params : nullptr);
+    Pattern = decoded.Params.BayerPattern;
+    return std::move(decoded.ImageData);
 }
 
 bool FMainDockSpace::PrepareExportPreview(const FExportSettings& Settings, const FExportRequest& Request)
@@ -2350,35 +2377,18 @@ bool FMainDockSpace::PrepareExportPreview(const FExportSettings& Settings, const
         return false;
     }
 
-    // 与实际导出使用相同的来源与参数。AsyncJob 运行期间，文档加载提交会延后，
-    // 确保 LoadedImage 在工作线程采样完成前有效。
-    const FImageLoadParams baseParams = Document->GetParams();
-    const FImageData* loadedImage = nullptr;
-    EBayerPattern bayerPattern = baseParams.BayerPattern;
-    if (Request.bUseLoadedImage)
-    {
-        const FImageDocument* active = GetDisplayedDocument();
-        if (active)
-        {
-            loadedImage = active->GetImageData();
-            bayerPattern = active->GetParams().BayerPattern;
-        }
-    }
-
+    auto job = BuildExportJob(Settings, Request, true);
     auto preview = std::make_shared<FExportPreview>();
     return AsyncJob.Start(
         FLocalization::Text(EUiText::ExportPreviewLoading), 1,
-        [preview, loadedImage, bayerPattern, baseParams, Settings, Request]() {
-            std::unique_ptr<FImageData> loaded;
-            const FImageData* source = loadedImage;
-            if (!Request.bUseLoadedImage)
+        [preview, job]() {
+            // 源文档已切换时回传空预览，避免反复重试或显示另一张图。
+            if (!job) return;
+            FExportSettings settings;
+            EBayerPattern pattern;
+            if (auto source = ResolveExportSource(*job, 0, settings, pattern))
             {
-                loaded = LoadForExport(Request.SourcePaths.front(), baseParams);
-                source = loaded.get();
-            }
-            if (source)
-            {
-                *preview = MakeExportPreview(*source, Settings.Display, bayerPattern);
+                *preview = MakeExportPreview(*source, settings.Display, pattern);
             }
         },
         [this, preview]() { ExportPanel->SetPreview(*preview); });
@@ -2391,25 +2401,11 @@ void FMainDockSpace::PerformExport(const FExportSettings& Settings, const FExpor
         return;
     }
 
-    auto job = std::make_shared<FExportJob>();
-
-    job->Settings = Settings;
-    job->SourcePaths = Request.SourcePaths;
-    job->bUseLoadedImage = Request.bUseLoadedImage;
-    job->BaseParams = Document->GetParams();
-    job->BayerPattern = job->BaseParams.BayerPattern;
-
-    if (Request.bUseLoadedImage)
+    auto job = BuildExportJob(Settings, Request, false);
+    if (!job)
     {
-        // 用户看到的那一帧（可能是多帧文件的第 N 帧，也可能刚改过 stride），
-        // 重新读盘会得到另一幅图
-        FImageDocument* active = GetDisplayedDocument();
-
-        if (active)
-        {
-            job->LoadedImage = active->GetImageData();
-            job->BayerPattern = active->GetParams().BayerPattern;
-        }
+        ExportPanel->SetResult({ FLocalization::Text(EUiText::ExportSourceChanged), true });
+        return;
     }
 
     // 工作线程抛异常时也得有个能显示给用户的结果，否则点完"开始导出"什么都不会发生
@@ -2432,6 +2428,13 @@ FExportResult FMainDockSpace::RunExportJob(const FExportJob& Job, const std::fun
 {
     FExportResult result;
 
+    std::vector<std::string> outputPaths;
+    if (!FImageExporter::PlanOutputPaths(Job.Settings, Job.SourcePaths, outputPaths, result.Text))
+    {
+        result.bHasError = true;
+        return result;
+    }
+
     int32_t successCount = 0;
     int32_t failureCount = 0;
     std::string firstError;
@@ -2440,20 +2443,10 @@ FExportResult FMainDockSpace::RunExportJob(const FExportJob& Job, const std::fun
     {
         const std::string& sourcePath = Job.SourcePaths[i];
         const std::string fileName = std::filesystem::u8path(sourcePath).filename().u8string();
-
-        const FImageData* data = nullptr;
-        std::unique_ptr<FImageData> loaded;
-
-        if (Job.bUseLoadedImage)
-        {
-            data = Job.LoadedImage;
-        }
-        else
-        {
-            loaded = LoadForExport(sourcePath, Job.BaseParams);
-            data = loaded.get();
-        }
-
+        const std::string& outputPath = outputPaths[i];
+        FExportSettings settings;
+        EBayerPattern pattern;
+        auto data = ResolveExportSource(Job, i, settings, pattern);
         if (!data || !data->IsValid())
         {
             ++failureCount;
@@ -2467,11 +2460,8 @@ FExportResult FMainDockSpace::RunExportJob(const FExportJob& Job, const std::fun
         }
         else
         {
-            const std::string outputPath = FImageExporter::MakeOutputPath(Job.Settings, sourcePath);
-
             std::string error;
-
-            if (FImageExporter::Export(*data, Job.BayerPattern, Job.Settings, outputPath, error))
+            if (FImageExporter::Export(*data, pattern, settings, outputPath, error))
             {
                 ++successCount;
                 result.OutputPaths.push_back(outputPath);
@@ -2524,14 +2514,12 @@ FExportResult FMainDockSpace::RunExportJob(const FExportJob& Job, const std::fun
 
 void FMainDockSpace::UpdateViewTarget()
 {
-    const bool bHasMain =
-        Document && Document->GetImageData() && Document->GetImageData()->IsValid();
-    const bool bHasCompare =
-        CompareDocument && CompareDocument->GetImageData() &&
-        CompareDocument->GetImageData()->IsValid();
-    PropertyPanel->SetTargetSelectionAvailable(bHasMain && bHasCompare);
+    const bool bHasMain = Document->IsValid();
+    const bool bHasCompare = CompareDocument->IsValid();
+    const bool bCanEditCompare = !CompareDocument->GetEditSource().FilePath.empty();
+    PropertyPanel->SetTargetSelectionAvailable(bCanEditCompare);
 
-    if (!bHasCompare && PropertyPanel->GetTarget() == EPropertyTarget::Compare)
+    if (!bCanEditCompare && PropertyPanel->GetTarget() == EPropertyTarget::Compare)
     {
         PropertyPanel->SetTarget(EPropertyTarget::Main);
         SyncPanelFromDocument();
@@ -2540,6 +2528,10 @@ void FMainDockSpace::UpdateViewTarget()
     FImageDocument* primary = Document.get();
     FImageDocument* secondary = nullptr;
     FImageDocument* singleImageComparePeer = nullptr;
+    if (ComparePanel->GetViewTarget() == EViewTarget::SideBySide && !(bHasMain && bHasCompare))
+    {
+        ComparePanel->SetViewTarget(bHasCompare ? EViewTarget::Compare : EViewTarget::Main);
+    }
     const EViewTarget viewTarget = ComparePanel->GetViewTarget();
 
     switch (viewTarget)
@@ -2591,7 +2583,11 @@ void FMainDockSpace::UpdateViewTarget()
                 viewTarget == EViewTarget::Compare
                     ? EPropertyTarget::Compare
                     : EPropertyTarget::Main;
-            PropertyPanel->SetTarget(propertyTarget);
+            // 失败时画布可退回主图，正在修正的对比图草稿仍须保持选中。
+            if (!GetTargetDocument()->HasFailedLoad())
+            {
+                PropertyPanel->SetTarget(propertyTarget);
+            }
             SyncPanelFromDocument();
         }
         else
@@ -2650,8 +2646,8 @@ void FMainDockSpace::UpdateViewTarget()
 
 void FMainDockSpace::SwitchSingleImageView()
 {
-    if (!ComparePanel || !Document || !Document->GetImageData() ||
-        !CompareDocument || !CompareDocument->GetImageData())
+    if (!ComparePanel || !Document || !Document->IsValid() ||
+        !CompareDocument || !CompareDocument->IsValid())
     {
         return;
     }
@@ -3190,9 +3186,7 @@ void FMainDockSpace::ClearStoredData(bool bOnlyImagePropertyCache)
         ComparePanel->SetViewTarget(EViewTarget::Main);
         AppliedViewTarget.reset();
         SingleImageCompareHintExpiresAt.reset();
-        bWasSingleImageCompareModeActive =
-            Document && Document->GetImageData() &&
-            CompareDocument && CompareDocument->GetImageData();
+        bWasSingleImageCompareModeActive = Document->IsValid() && CompareDocument->IsValid();
         UpdateViewTarget();
     }
 
@@ -3695,7 +3689,7 @@ void FMainDockSpace::Render()
         MenuBar->SetExportEnabled(
             !bImageLoading &&
             displayed != nullptr &&
-            displayed->GetImageData() != nullptr);
+            displayed->IsValid());
     }
 
     MenuBar->Render();

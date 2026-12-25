@@ -12,6 +12,7 @@
 #include "Image/FImageData.h"
 #include "Image/FImageFormatDesc.h"
 #include "Image/FImageSampler.h"
+#include "FProbeTable.h"
 #include "FToast.h"
 #include "FUiIcons.h"
 #include "FUiScale.h"
@@ -476,31 +477,19 @@ namespace
         return containerCenterY - glyphCenterY;
     }
 
-    std::string FormatHex(const FPixelSample& Sample)
-    {
-        char buffer[16];
-
-        std::snprintf(buffer, sizeof(buffer), "#%02X%02X%02X",
-                      static_cast<int32_t>(Sample.Rgb[0] * 255.0f + 0.5f),
-                      static_cast<int32_t>(Sample.Rgb[1] * 255.0f + 0.5f),
-                      static_cast<int32_t>(Sample.Rgb[2] * 255.0f + 0.5f));
-
-        return buffer;
-    }
-
     /**
      * 把像素探针里显示的内容拼成可粘贴的纯文本
      *
      * 一行一条数据，列之间用制表符 —— 粘进表格能自动分列，粘进纯文本编辑器也不会糊成一片；
      * 换行用 CRLF，这是 Windows 剪贴板的惯例（只认 CRLF 的程序会把 \n 粘成一整行）。
      *
-     * @param Compare 平铺模式下的对比图取样，单图模式传 nullptr
+     * @param Table 平铺模式下已经配对的探针表格，单图模式传 nullptr
      */
     std::string BuildProbeText(
         int32_t ImageX,
         int32_t ImageY,
         const FPixelSample& Main,
-        const FPixelSample* Compare)
+        const FProbeTable* Table)
     {
         char line[256];
         std::string text;
@@ -508,25 +497,9 @@ namespace
         std::snprintf(line, sizeof(line), FLocalization::Text(EUiText::CopiedCoordinates), ImageX, ImageY);
         text += line;
 
-        if (Compare)
+        if (Table)
         {
-            text += FLocalization::Text(EUiText::CopiedSampleHeader);
-
-            const int32_t count = std::min(Main.Count, Compare->Count);
-
-            for (int32_t i = 0; i < count; ++i)
-            {
-                const int32_t delta = Main.Values[i] - Compare->Values[i];
-
-                std::snprintf(line, sizeof(line), "%s\t%d\t%d\t%s%d\r\n",
-                              Main.Labels[i], Main.Values[i], Compare->Values[i],
-                              delta > 0 ? "+" : "", delta);
-                text += line;
-            }
-
-            std::snprintf(line, sizeof(line), "RGB\t%s\t%s\r\n",
-                          FormatHex(Main).c_str(), FormatHex(*Compare).c_str());
-            text += line;
+            Table->AppendTsv(text);
         }
         else
         {
@@ -542,7 +515,7 @@ namespace
                 text += line;
             }
 
-            std::snprintf(line, sizeof(line), "RGB\t%s\r\n", FormatHex(Main).c_str());
+            std::snprintf(line, sizeof(line), "RGB\t%s\r\n", FProbeTable::FormatHex(Main).c_str());
             text += line;
 
             if (Main.bPipelineActive)
@@ -1589,6 +1562,12 @@ void FImageViewer::RenderImage()
     if (bTiled)
     {
         primaryLabel = FLocalization::Text(EUiText::MainImage);
+    }
+    else if (Document->HasFailedLoad())
+    {
+        singleImageFileName = GetDocumentFileName(Document);
+        primaryLabel = singleImageFileName.c_str();
+        primaryIdentityLabel = FLocalization::Text(EUiText::PreviousPreview);
     }
     else if (bSingleImageSwitchEnabled)
     {
@@ -2654,12 +2633,12 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
         return;
     }
 
-    // 平铺模式下同时取对比图在**同一坐标**的值，直接把差值摆出来
-    const bool bSideBySide = IsSideBySide();
+    // 只在同一坐标两侧都能取样时构造对照表，异构通道分行展示。
+    FProbeTable table;
     FPixelSample compareSample;
     bool bHasCompare = false;
 
-    if (bSideBySide)
+    if (IsSideBySide())
     {
         const FImageData* compareData = SecondaryDocument->GetImageData();
         const FDisplaySettings& compareDisplay = SecondaryDocument->GetDisplaySettings();
@@ -2667,6 +2646,14 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
         bHasCompare = FImageSampler::SamplePixel(
             *compareData, ImageX, ImageY,
             compareDisplay, SecondaryDocument->GetParams().BayerPattern, compareSample);
+        if (bHasCompare)
+        {
+            table.Build(
+                { mainSample, FImageFormatDesc::Get(mainData->GetFormat()),
+                  mainDisplay, Document->GetParams().BayerPattern },
+                { compareSample, FImageFormatDesc::Get(compareData->GetFormat()),
+                  compareDisplay, SecondaryDocument->GetParams().BayerPattern });
+        }
     }
 
     // 右键把探针里的内容整条拷走。
@@ -2675,7 +2662,7 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
     {
         const std::string text = BuildProbeText(
-            ImageX, ImageY, mainSample, bHasCompare ? &compareSample : nullptr);
+            ImageX, ImageY, mainSample, bHasCompare ? &table : nullptr);
 
         ImGui::SetClipboardText(text.c_str());
         FToast::Show(FLocalization::Text(EUiText::CopiedToClipboard));
@@ -2688,44 +2675,42 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
 
     if (bHasCompare)
     {
-        // 三列：分量名 / 主图 / 对比图 / 差值
-        if (ImGui::BeginTable("##ProbeTable", 4, ImGuiTableFlags_SizingFixedFit))
+        if (ImGui::BeginTable("##ProbeTable", FProbeTable::ColumnCount, ImGuiTableFlags_SizingFixedFit))
         {
-            ImGui::TableSetupColumn("");
-            ImGui::TableSetupColumn(FLocalization::Text(EUiText::MainImage));
-            ImGui::TableSetupColumn(FLocalization::Text(EUiText::CompareImage));
-            ImGui::TableSetupColumn(FLocalization::Text(EUiText::Difference));
+            for (EUiText header : FProbeTable::Headers)
+            {
+                ImGui::TableSetupColumn(FLocalization::Text(header));
+            }
             ImGui::TableHeadersRow();
 
-            const int32_t count = std::min(mainSample.Count, compareSample.Count);
-
-            for (int32_t i = 0; i < count; ++i)
+            for (const auto& row : table.Rows)
             {
                 ImGui::TableNextRow();
-
-                ImGui::TableSetColumnIndex(0);
-                ImGui::Text("%s", mainSample.Labels[i]);
-
-                ImGui::TableSetColumnIndex(1);
-                ImGui::Text("%d", mainSample.Values[i]);
-
-                ImGui::TableSetColumnIndex(2);
-                ImGui::Text("%d", compareSample.Values[i]);
-
-                ImGui::TableSetColumnIndex(3);
-                const int32_t delta = mainSample.Values[i] - compareSample.Values[i];
-
-                if (delta == 0)
+                for (int32_t column = 0; column < FProbeTable::ColumnCount; ++column)
                 {
-                    ImGui::TextDisabled("0");
-                }
-                else
-                {
-                    ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.3f, 1.0f), "%+d", delta);
+                    ImGui::TableSetColumnIndex(column);
+                    const std::string& value = row[column];
+                    if (value == "-" || (column == FProbeTable::Difference && value == "0"))
+                    {
+                        ImGui::TextDisabled("%s", value.c_str());
+                    }
+                    else if (column == FProbeTable::Difference)
+                    {
+                        const ImVec4 kProbeDifferenceColor(1.0f, 0.55f, 0.3f, 1.0f);
+                        ImGui::TextColored(kProbeDifferenceColor, "%s", value.c_str());
+                    }
+                    else
+                    {
+                        ImGui::TextUnformatted(value.c_str());
+                    }
                 }
             }
 
             ImGui::EndTable();
+        }
+        if (table.bHasUnpairedChannels)
+        {
+            ImGui::TextDisabled("%s", FLocalization::Text(EUiText::ProbeDifferenceHelp));
         }
 
         ImGui::Separator();
@@ -2762,10 +2747,7 @@ void FImageViewer::RenderPixelProbe(int32_t ImageX, int32_t ImageY)
                            ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop,
                            FUiScale::Apply(48.0f, 24.0f));
         ImGui::SameLine();
-        ImGui::Text("#%02X%02X%02X",
-                    static_cast<int32_t>(mainSample.Rgb[0] * 255.0f + 0.5f),
-                    static_cast<int32_t>(mainSample.Rgb[1] * 255.0f + 0.5f),
-                    static_cast<int32_t>(mainSample.Rgb[2] * 255.0f + 0.5f));
+        ImGui::TextUnformatted(FProbeTable::FormatHex(mainSample).c_str());
 
         // 只在传输函数确实生效时给 nits —— SDR 素材上这个数字是按参考白折算出来的，
         // 摆出来会被当成真实亮度

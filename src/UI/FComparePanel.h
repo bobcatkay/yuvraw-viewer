@@ -53,6 +53,7 @@ public:
 
     /// 用户请求重算差值时触发
     void SetOnComputeDiff(std::function<void(float)> Callback) { OnComputeDiff = std::move(Callback); }
+    void SetOnGainChanged(std::function<void()> Callback) { OnGainChanged = std::move(Callback); }
 
     /// 用户点击主图旁的"×"，要求移除主图
     void SetOnClearMain(std::function<void()> Callback) { OnClearMain = std::move(Callback); }
@@ -111,6 +112,7 @@ private:
 
     std::function<void(const std::string&)> OnPickCompareFile;
     std::function<void(float)> OnComputeDiff;
+    std::function<void()> OnGainChanged;
     std::function<void()> OnClearMain;
     std::function<void()> OnClearCompare;
 };

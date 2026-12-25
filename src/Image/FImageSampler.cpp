@@ -175,6 +175,10 @@ namespace
         OutSample.SourceRgb[0] = R;
         OutSample.SourceRgb[1] = G;
         OutSample.SourceRgb[2] = B;
+        if (Ctx.bSourceOnly)
+        {
+            return;
+        }
 
         FColorTransform::ApplyPipeline(Ctx.Pipeline, rgb, &nits);
 
@@ -326,7 +330,10 @@ namespace
             for (int32_t c = 0; c < 3; ++c)
             {
                 OutSample.SourceRgb[c] = rgb[c];
-                OutSample.Rgb[c] = FRawColorTransform::Encode(Ctx.Raw, rgb[c]);
+                if (!Ctx.bSourceOnly)
+                {
+                    OutSample.Rgb[c] = FRawColorTransform::Encode(Ctx.Raw, rgb[c]);
+                }
             }
 
             return true;

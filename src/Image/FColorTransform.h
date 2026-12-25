@@ -630,7 +630,8 @@ namespace FColorTransform
         p.bAbsoluteTransfer = IsAbsoluteTransfer(Display.Transfer) ? 1 : 0;
         p.HlgPeakNits = std::max(Display.HlgPeakNits, 1.0f);
         p.ExposureScale = std::pow(2.0f, Display.ExposureStops);
-        p.ToneMap = static_cast<int32_t>(Display.ToneMap);
+        // CPU 预览、导出与 GLSL uniform 共用此处展开的有效算子。
+        p.ToneMap = static_cast<int32_t>(Display.GetSdrOutputToneMap());
         p.ToneMapWhite = std::max(Display.ToneMapWhite, 1.0f);
         p.bShowOutOfRange = Display.bShowOutOfRange ? 1 : 0;
         p.OutputMode = Output.bHdr ? 1 : 0;

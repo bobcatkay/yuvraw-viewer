@@ -15,7 +15,7 @@ src/
     FMainDockSpace         布局 + 三个文档的协调 + 快捷键 + 最近文件 + 拖放派发
     FImageConfigCache     **按规范化文件路径持久化加载/显示/视图配置**（版本化有界 LRU，默认 100 张）
     FDirectoryImagePropertyHistory **按目录与文件后缀记录本次运行中上一张主图的加载/显示属性**（不持久化）
-    FImageDocument         **文件路径 + 加载参数 + 显示设置 + 解码结果 + GPU 纹理** 的聚合体
+    FImageDocument         成功来源、只读像素快照、GPU 纹理与独立的失败请求草稿
     FCommandLine           命令行解析
     FHdrDisplay            显示器 HDR 能力探测（DXGI + Win32 显示配置，与渲染 API 无关）
     FHdrPresenter          **HDR 呈现层**：fp16 FBO + WGL_NV_DX_interop2 + D3D11 交换链
@@ -39,16 +39,18 @@ src/
     FWicImageLoader        PNG/JPEG/BMP/TIFF/GIF/HEIF（走 Windows WIC，无第三方依赖）
     FColorTransform        **整条色彩管线的唯一真值来源**：YUV 矩阵 + EOTF + 原色 + 色调映射
     FImageSampler          源 RGB 码值/像素探针采样 + 整图转 SDR RGB8
-    FCodeHistogram.h       无 GL/UI 依赖：完整位深分桶、越界计数、保留全部计数的绘图聚合
-    FImageCompare          差值图 + 最大差/平均差/差异占比/PSNR
-    FImageExporter         导出：转 RGB8 -> 旋转 -> 等比例重采样 -> 编码（PNG/JPEG/BMP 走 WIC）
+    FCodeHistogram.h       独立于 GL/UI，按有效位深分桶、64 位计数、越界计数和保留全部计数的绘图聚合
+    FSourceHistogram       源 RGB 与亮度的异步分层预览、精确统计及过期任务取消
+    FImageCompare          RGB8 转换参数变化判断、差值图及最大差、平均差、差异占比与 PSNR
+    FImageExporter         整批输出路径预检、RGB8 转换、旋转、等比例重采样和编码（PNG/JPEG/BMP 走 WIC）
     FWebpEncoder           **自研无损 WebP(VP8L) 编码器** —— Windows 只有解码器，详见 export.md
   UI/
     FMenuBar               文件/设置/帮助菜单（文件菜单留了 extras 插槽给"最近打开"）
     FFileExplorer          目录浏览 + 图像文件过滤 + Shift/Ctrl 多选 + 右键"添加为对比图/导出"
     FImageViewer           按文档槽位保存显示模式/缩放平移/镜像旋转、像素探针、并排对比、局部加载动画、可滚动 EXIF 浮层
     FPropertyPanel         编辑对象切换 + 格式/分辨率(含候选下拉)/stride/位深/Bayer + 色彩标准/范围/通道
-    FHistogramPanel        RGB + 亮度直方图（降采样统计）
+    FProbeTable.h          平铺探针与剪贴板共用的通道、量程和差值表
+    FHistogramPanel        展示源 RGB 和亮度的采样比例、精确计数与越界分量
     FComparePanel          对比图选择、移除主图/对比图、差值计算、统计量、显示目标切换
     FExportPanel           导出设置的模态弹窗（格式/色彩矩阵/旋转/等比例缩放/保存目录）
     FUiIcons               ImDrawList 画的文件夹/文件/镜像/旋转/链条/并联图标 + 转圈动画 + 忙碌遮罩（字体没有 emoji，详见 ui.md）
@@ -70,6 +72,8 @@ src/
 tests/
   TestFormatDesc.cpp       格式描述表自检
   TestColorPipeline.cpp    色彩管线自检（对着公开标准断言）
+  TestCodeHistogram.cpp    直方图采样分布、精确计数和异步换图
+  TestImageSampler.cpp     像素取样、探针通道配对与差值输入
   TestWebpEncoder.cpp      无损 WebP 往返自检
   TestImageExporter.cpp    导出流水线自检
   TestAsyncImageLoadMailbox.cpp 异步请求代际/合并/取消自检

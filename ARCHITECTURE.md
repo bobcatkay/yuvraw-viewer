@@ -55,7 +55,9 @@ Self-describing images prioritize headers. Headerless inputs combine explicit pa
 
 The loading mailbox keeps one running request and one latest pending request. Each new request increments the generation so stale decoding cannot replace a newer image. Background upload creates new textures, issues a fence and flush in the shared context, and hands them to the main thread for zero-wait polling. Mismatched function tables or unavailable shared contexts fall back to background decoding with main-thread upload. CPU pixels and textures change together; the previous image remains visible during loading.
 
-Background difference and export jobs read current document pixels. Operations that change documents are restricted while these jobs run, and new loading results are committed later. Workers never operate on ImGui or panel objects.
+Failed loads keep an editable draft separate from the last successful image. The previous pixels remain available for preview only. An empty workspace accepts the first comparison as its main image.
+
+Background difference and export jobs defer new document commits. Workers never operate on ImGui or panel objects. Both inputs use the main image's RGB8 conversion settings for differences. Changing those settings clears the image and statistics. Gain affects only the visualization. The tiled probe and clipboard share a table that subtracts only compatible source channels.
 
 ## Formats and color
 
@@ -65,9 +67,13 @@ YCbCr matrix, primaries, and transfer function are independent and must not be i
 
 Histograms consistently use `SourceRgb`, retaining HLG/PQ encoding. `GetSourceBitDepth()` selects one bin per code over `0..2^depth-1`: P010 uses 10 bits despite its 16-bit container; configurable RAW uses its effective depth; RGB10_A2 uses 10-bit RGB independently of its 2-bit alpha; images already decoded to RGBA8 use 8 bits. Luma is an encoded-value brightness proxy, using the selected YUV matrix coefficients for YUV, rather than nit luminance.
 
-`FCodeHistogram` retains the full bins and reports underflow/overflow separately instead of accumulating them at the endpoints. The panel sums every bin into visible-width code intervals before applying the optional logarithmic count scale. Tooltips report each interval's actual code limits and untransformed sample count.
+`FSourceHistogramTask` reads an immutable image snapshot in the background. For images above 250,000 pixels, it first shows a reproducible stratified preview with the sampling percentage and then replaces it with exact counts. A change to the image or source interpretation cancels the previous calculation. Display-only changes such as exposure leave the calculation running.
 
-Export interprets source pixels, converts to RGB8, resamples with preserved aspect ratio, then encodes. Downscaling uses area averaging; upscaling uses bilinear interpolation. Current-image export reads the loaded data and settings; batch export loads files individually. Output is SDR RGB8 without input alpha, sensor bit depth, or HDR metadata.
+`FCodeHistogram` uses 64-bit integer counts for every code and tracks underflow and overflow separately. The panel sums every bin into visible-width code intervals before applying the optional logarithmic count scale. Tooltips report each interval's actual code limits and untransformed sample count.
+
+Current-image export verifies the pixel snapshot selected when the dialog opened. File exports share the viewer's decoding and RAW correction rules. Applying the main settings across a batch is optional. Before writing, the exporter reserves every input and output path and renames conflicts even when overwrite is enabled.
+
+Export converts to SDR RGB8, applies the selected rotation, resamples with preserved aspect ratio, then encodes. Downscaling weights pixels by coverage using 64-bit sums. Upscaling uses bilinear interpolation. Output omits input alpha, sensor bit depth and HDR metadata.
 
 ## HDR and resource lifetime
 

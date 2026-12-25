@@ -48,7 +48,7 @@ public:
     void SetTarget(EPropertyTarget InTarget) { Target = InTarget; }
 
     /**
-     * 是否同时存在主图与对比图。仅有一张图时隐藏目标下拉框。
+     * 对比槽位有文件时允许切换编辑目标，包括需要修正参数的失败请求。
      */
     void SetTargetSelectionAvailable(bool bAvailable) { bTargetSelectionAvailable = bAvailable; }
 

@@ -15,6 +15,7 @@ namespace
 {
     const ImVec4 kPanelTabTextColor(1.0f, 1.0f, 1.0f, 1.0f);
     constexpr int32_t kPanelTabStyleColorCount = 5;
+    constexpr float kMaximumDifferenceGain = 64.0f;
 }
 
 FComparePanel::FComparePanel()
@@ -95,13 +96,14 @@ void FComparePanel::Render()
     ImGui::Text(FLocalization::Text(EUiText::MainImage));
     ImGui::SameLine();
 
-    if (RenderClearButton("##ClearMain", FLocalization::Text(EUiText::RemoveMainImage), MainDocument && MainDocument->GetImageData()) && OnClearMain)
+    if (RenderClearButton("##ClearMain", FLocalization::Text(EUiText::RemoveMainImage),
+            MainDocument && !MainDocument->GetEditSource().FilePath.empty()) && OnClearMain)
     {
         OnClearMain();
     }
 
     // 关闭请求由 DockSpace 在下一帧绘制前处理，当前帧继续使用完整文档。
-    if (MainDocument && MainDocument->GetImageData())
+    if (MainDocument && MainDocument->IsValid())
     {
         const std::string name = std::filesystem::u8path(MainDocument->GetFilePath()).filename().u8string();
         ImGui::TextWrapped("%s", name.c_str());
@@ -118,12 +120,13 @@ void FComparePanel::Render()
     ImGui::Text(FLocalization::Text(EUiText::CompareImage));
     ImGui::SameLine();
 
-    if (RenderClearButton("##ClearCompare", FLocalization::Text(EUiText::RemoveCompareImage), CompareDocument && CompareDocument->GetImageData()) && OnClearCompare)
+    if (RenderClearButton("##ClearCompare", FLocalization::Text(EUiText::RemoveCompareImage),
+            CompareDocument && !CompareDocument->GetEditSource().FilePath.empty()) && OnClearCompare)
     {
         OnClearCompare();
     }
 
-    if (CompareDocument && CompareDocument->GetImageData())
+    if (CompareDocument && CompareDocument->IsValid())
     {
         const std::string name = std::filesystem::u8path(CompareDocument->GetFilePath()).filename().u8string();
         ImGui::TextWrapped("%s", name.c_str());
@@ -157,11 +160,15 @@ void FComparePanel::Render()
     ImGui::Text(FLocalization::Text(EUiText::Difference));
 
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::SliderFloat(u8"##Gain", &Gain, 1.0f, 64.0f, FLocalization::Text(EUiText::DifferenceGain));
+    if (ImGui::SliderFloat(u8"##Gain", &Gain, 1.0f, kMaximumDifferenceGain,
+            FLocalization::Text(EUiText::DifferenceGain)) && OnGainChanged)
+    {
+        OnGainChanged();
+    }
 
     const bool bCanCompare =
-        MainDocument && MainDocument->GetImageData() &&
-        CompareDocument && CompareDocument->GetImageData();
+        MainDocument && MainDocument->IsValid() &&
+        CompareDocument && CompareDocument->IsValid();
 
     ImGui::BeginDisabled(!bCanCompare);
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
@@ -219,8 +226,8 @@ void FComparePanel::Render()
     ImGui::Separator();
     ImGui::Text(FLocalization::Text(EUiText::CompareMode));
 
-    const bool bHasCompare = CompareDocument && CompareDocument->GetImageData();
-    const bool bHasDiff = DiffDocument && DiffDocument->GetImageData();
+    const bool bHasCompare = CompareDocument && CompareDocument->IsValid();
+    const bool bHasDiff = DiffDocument && DiffDocument->IsValid();
     const bool bSingleImage = IsSingleImageViewTarget(ViewTarget);
 
     if (ImGui::RadioButton(FLocalization::Text(EUiText::SingleImageSwitch), bSingleImage))

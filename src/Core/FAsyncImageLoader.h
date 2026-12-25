@@ -86,7 +86,16 @@ struct FImageLoadResult
     std::string LastError;
     std::string ParameterSource;
     std::optional<FRawDisplaySettings> RawDisplay;
-    bool bPreserveRawSettings = false;
+
+    /** 打开与导出遵循同一规则：本文件手工设置优先，其次是本次读取的 TXT。 */
+    FDisplaySettings ResolveDisplay(FDisplaySettings Display) const
+    {
+        if (!Display.Raw.bConfigured)
+        {
+            Display.Raw = RawDisplay.value_or(FRawDisplaySettings{});
+        }
+        return Display;
+    }
 
     std::unique_ptr<FImageData> ImageData;
     std::unique_ptr<FTextureData> TextureData;
@@ -204,6 +213,9 @@ public:
 
     /** 同步兼容入口：复用与后台线程完全相同的参数解析与解码规则。 */
     static FImageLoadResult DecodeOnCallingThread(FImageLoadRequest Request);
+
+    /// 导出预览只推断无头文件的参数，不在 UI 线程解码。
+    static FImageLoadParams PreviewAutomaticParams(const std::string& Path);
 
     /** 共享上传不可用时，在主线程完成回退纹理创建并记录耗时。 */
     static bool UploadTextureOnCallingThread(FImageLoadResult& Result);

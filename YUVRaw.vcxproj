@@ -208,6 +208,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)tools\Copy
     <ClCompile Include="src\Image\FResolutionGuess.cpp" />
     <ClCompile Include="src\Image\FImageLoader.cpp" />
     <ClCompile Include="src\Image\FImageSampler.cpp" />
+    <ClCompile Include="src\Image\FSourceHistogram.cpp" />
     <ClCompile Include="src\Image\FDngImageLoader.cpp" />
     <ClCompile Include="src\Image\FRawImageLoader.cpp" />
     <ClCompile Include="src\Image\FRawMetadata.cpp" />
@@ -275,6 +276,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(ProjectDir)tools\Copy
     <ClInclude Include="src\UI\FFileExplorer.h" />
     <ClInclude Include="src\UI\FImageViewer.h" />
     <ClInclude Include="src\UI\FPropertyPanel.h" />
+    <ClInclude Include="src\UI\FProbeTable.h" />
+    <ClInclude Include="src\Image\FSourceHistogram.h" />
     <ClInclude Include="src\UI\FToast.h" />
     <ClInclude Include="src\UI\FThemeColorPicker.h" />
     <ClInclude Include="src\UI\FUiIcons.h" />
